@@ -2,10 +2,12 @@
 
 > 代码基线：`4a56a29 feat: finalize data-driven DSM mapping pipeline`  
 > 正式样例：`outputs/run296`（8295 个组件、238 个阵列）  
-> 测试：`119 passed`（本机复跑）
+> 测试：`122 passed`（2026-11-26 本机复跑）
 > 本文目的：说明算法流程、每一步的设计动机、为什么这套组合有效，以及代码与文档不一致、值得警惕的地方。
 
 > **2026-11-24 变更**：反向一致性检查与 `edge_confidence` 已从代码中移除。本文第 2.4.2、5.1、5.6 节保留为“已移除问题的分析记录”，其余流程、证据和结论仍适用。
+
+> **2026-11-26 变更**：tile 面积目标由 1% 改为 2%（保留）。本文中 1% 的推导、tile 尺寸（141 24.6 m / 296 29.6 m）及全部计数均为 1% 时代的历史记录；2% 下 141 为 34.8 m，296 触 40 m 上限（实际 1.83%）。同日移除歧义/alias 筛选，只保留二维位移域；第 2.4.3、3.3、5.2、5.3 节的相关分析转为历史记录。
 
 ---
 
@@ -26,7 +28,7 @@
 ```text
 可见光/热像 DSM
   → 公共 0.1 m 米制网格 + 联合有效掩膜
-  → 面积 1% 的自适应瓦片，50% 重叠
+  → 面积 2% 的自适应瓦片（296 触 40 m 上限），50% 重叠
   → 半分辨率 ECC 给粗初值，全分辨率掩膜 NCC 给 top-5 候选
   → 歧义 / alias / 位移域筛选
   → 覆盖数归一化 + 支撑加权 + 鲁棒相似变换 + 高斯 RBF 残差
@@ -118,7 +120,7 @@ DSM 不同：它是摄影测量重建出的**几何表面**，单位是米。可
   公共米制网格 r=0.1 m；交集包围盒
   双线性重投影；nodata→NaN；J=Jv∧Jt
                ▼
-  自适应 tiling：A_t=1%·A_overlap，step=T/2
+  自适应 tiling：A_t=2%·A_overlap，step=T/2
                ▼
   每块 tile：
     vf≥0.5 且纹理标准差足够
@@ -325,9 +327,9 @@ OpenCV 的 ECC 会把整块 tile 都纳入计算；如果 nodata 被填成 0 或
 
 #### 2.4.2 反向一致性（已移除）
 
-原实现用正向/反向 ECC 的位移和判断一致性。由于正反向使用同一相关面、反向 prior 是正向的相反数，`e_fb` 在当前实现下恒为 0（141 全部记录最大 3e-9 m），这个门没有筛选作用。2026-11-24 已移除反向 ECC、`fb_error_m`、`consistent`/`reverse_cc` 以及协方差中的 `e_fb²I` 项；`accepted` 现在只要求 `ambiguous=0`。原分析保留在第 5.1 节，作为“为什么删除”的记录。
+原实现用正向/反向 ECC 的位移和判断一致性。由于正反向使用同一相关面、反向 prior 是正向的相反数，`e_fb` 在当前实现下恒为 0（141 全部记录最大 3e-9 m），这个门没有筛选作用。2026-11-24 已移除反向 ECC、`fb_error_m`、`consistent`/`reverse_cc` 以及协方差中的 `e_fb²I` 项；`accepted` 曾要求 `ambiguous=0`，2026-11-26 起改为等于位移域保留的全部记录。原分析保留在第 5.1 节，作为“为什么删除”的记录。
 
-#### 2.4.3 歧义与 alias（二维候选 mode 质量）
+#### 2.4.3 歧义与 alias（二维候选 mode 质量，2026-11-26 起仅诊断）
 
 **做什么**（`masked_ecc.py`）
 
@@ -341,6 +343,8 @@ ambiguous = (M_1 < 0.73 ∧ d(m_1,m_2) ≥ threshold) ∨ alias_conflict
 
 alias_conflict = 全局峰在 prior 外 ∧ cc_global > cc_best + 0.05
 ```
+
+**2026-11-26 起该判定只写入记录，不参与场拟合筛选；下面是对当时设计动机的历史分析。**
 
 **为什么从 margin 改为 mode 质量**
 
@@ -754,8 +758,8 @@ run296 的 8295 个组件中，8293 个 conservative，56 个点因目标 nodata
 | prior 2 m | 1 m/3 m | 覆盖真实 drift，限制 alias 搜索 | V3B：1 m 增加 accepted 但隐藏竞争峰 | 真实 >2 m 漂移被截断 |
 | top-5 候选 | 只取 top-1 | 歧义/协方差/诊断需要第二峰 | `candidate_top_mass`、`cc_second`、`separation` | 单候选时无唯一性证据 |
 | 反向一致性（已移除） | 无 | 设计上检测不对称匹配 | 原实现恒为 0 | 2026-11-24 移除 |
-| 二维候选 mode 质量 | 只看 margin | 利用 top-5 空间分布，处理多峰分摊 | 合成候选测试 | 软权重未标定 |
-| alias_conflict | 无 | 防止 prior 窗口制造假自信 | 141 存在 conflict | 全局峰也可能错 |
+| 二维候选 mode 质量（2026-11-26 起仅诊断） | 只看 margin | 利用 top-5 空间分布，处理多峰分摊 | 合成候选测试 | 软权重未标定；已不参与筛选 |
+| alias_conflict（2026-11-26 起仅诊断） | 无 | 防止 prior 窗口制造假自信 | 141 存在 conflict | 全局峰也可能错 |
 | 二维 KDE 位移域 | 逐轴 mode / median-MAD | 抗离散 alias 且保留二维支持 | 296 面板不变；141 域不同 | 多数 alias / 带宽敏感 |
 | qf=vf^1.5 | vf / vf² | 惩罚低覆盖但不过度 | 工程经验 | 指数未严格标定 |
 | 覆盖数归一化 | 不归一化 | 防止重叠密集区主导 | 50% 重叠必然产生非均匀计数 | tile/8 离散近似 |
@@ -784,7 +788,7 @@ run296 的 8295 个组件中，8293 个 conservative，56 个点因目标 nodata
 
 **原影响**：`consistent` 这个门没有筛选作用，却给人“独立验证”的错觉。
 
-**处理**：2026-11-24 已移除反向 ECC、`fb_error_m`、`consistent`/`reverse_cc`、`FB_TOLERANCE_M` 和协方差中的 `e_fb²I` 项；`accepted` 现在只要求 `ambiguous=0`。如果未来需要真正独立的一致性检查，应重新设计（不加 prior、用不同窗口/掩膜，或在图像域比较 warp 后的残差）。
+**处理**：2026-11-24 已移除反向 ECC、`fb_error_m`、`consistent`/`reverse_cc`、`FB_TOLERANCE_M` 和协方差中的 `e_fb²I` 项；`accepted` 曾只要求 `ambiguous=0`，2026-11-26 起改为等于位移域保留的全部记录。如果未来需要真正独立的一致性检查，应重新设计（不加 prior、用不同窗口/掩膜，或在图像域比较 warp 后的残差）。
 
 ### 5.2 周期估计在 141 上饱和到 2.0 m
 
@@ -897,13 +901,14 @@ run296 重跑对比：GLS 相对旧标量场的面板中心位移 mean **0.0174 
 | 参数 | 值 | 说明 |
 |---|---:|---|
 | 公共网格 r | 0.1 m | `PlanimetricInputs.resolution_m` |
-| 请求 tile 上限 | 40 m | `tile_m`，实际由 1% 面积决定 |
-| tile 面积目标 | 1% 重叠区 | `TARGET_TILE_AREA_RATIO` |
+| 请求 tile 上限 | 40 m | `tile_m`，实际由 2% 面积决定，超过上限时取 40 m |
+| tile 面积目标 | 2% 重叠区（296 触 40 m 上限） | `TARGET_TILE_AREA_RATIO` |
 | 重叠 | 50% | `step=tile/2` |
 | prior 半径 | 2 m | `prior_radius_m` |
 | top-k | 5 | `masked_ecc_candidates` |
 | 旧歧义 margin | 0.02 | 仅诊断 |
-| 候选 mode 质量下限 | 0.73 | `CANDIDATE_MODE_MASS_MIN` |
+| 候选 mode 质量下限 | 0.73（仅诊断） | `CANDIDATE_MODE_MASS_MIN` |
+| 歧义 / alias 筛选 | 无（仅记录） | 2026-11-26 移除 |
 | 候选 mean-shift 带宽 | 2 px | `CANDIDATE_MODE_BANDWIDTH_PX` |
 | 位移域 | 二维 KDE + mean-shift | 99.5% 椭圆 |
 | 域置信度 | 0.995 | χ²(2)=10.5966 |
@@ -911,9 +916,9 @@ run296 重跑对比：GLS 相对旧标量场的面板中心位移 mean **0.0174 
 | 域带宽系数 | 0.8 | `h=0.8·N^(-1/6)` |
 | 相似变换 | q-only 加权 IRLS | 4 轮，外点 0.2 |
 | 鲁棒阈值 | max(3·MAD, 0.5 m) | |
-| RBF 核长 | max(2.5T, 4δ0) | run296=74 m，141=61.5 m |
+| RBF 核长 | max(2.5T, 4δ0) | 2%：run296=100 m，141=87 m（1% 时代为 74/61.5 m） |
 | RBF ridge | 0.1 | |
-| 支撑硬保护 | nearest ≤ 2T | run296=59.2 m |
+| 支撑硬保护 | nearest ≤ 2T | 2%：run296=80 m，141=69.6 m |
 | 边界 bin | 2T | |
 | 边界局部半窗 | 2T | |
 | 边界拟合 taper | 4T | |
@@ -930,10 +935,10 @@ run296 重跑对比：GLS 相对旧标量场的面板中心位移 mean **0.0174 
 ```bash
 cd cross-modal-dsm-matching/photo-bridge
 PYTHONDONTWRITEBYTECODE=1 python3 -m pytest registration_algorithms/tests -q
-# 119 passed
+# 122 passed
 ```
 
-141 平面场实跑（仅场阶段，`visible_world={'panels': []}`）：
+141 平面场实跑（仅场阶段，`visible_world={'panels': []}`；以下为 1% tile 时代记录）：
 
 ```text
 joint=(2991, 2020), overlap=202.0×299.1 m
@@ -994,7 +999,7 @@ direct vs algorithm mean distance=0.4424 m, P95=0.7691 m
 - \(\sigma_f\) 在 296 上收缩到约 0.054 m 下界，弱可辨识；
 - 原始 DSM profile 协方差给出的 \(\beta_{\rm eff}\) 过大，尚未做空间自相关/有效样本数修正。
 
-因此生产仍走“二维候选 mode 质量 + 二维 KDE 域 + GLS RBF”路径。
+因此生产仍走“二维 KDE 位移域 + GLS RBF”路径；二维候选 mode 质量与 alias 只作诊断。
 
 ### 7.5 术语
 

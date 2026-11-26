@@ -132,8 +132,9 @@ def _register_tile(visible, thermal, joint, transform, resolution,
     The ECC search is computed over the candidate-dependent common mask, not
     over zero-filled nodata pixels.  The best forward peak is paired with the
     second forward peak (period ambiguity) and their spread (observation
-    covariance).  A tile is still always a produced observation; the field-fit
-    caller decides whether its flags permit admission.
+    covariance).  A tile is always a produced observation: ambiguity and alias
+    are recorded for diagnostics and never remove it; only the displacement
+    domain filter does.
     """
     mask = joint[top:top + tile, left:left + tile]
     valid_fraction = float(mask.mean())
@@ -268,8 +269,9 @@ def _register_tile(visible, thermal, joint, transform, resolution,
         "sigma_e": sigma_e,
         "sigma_n": sigma_n,
         "sigma_en": sigma_en,
-        # Compatibility: every produced record is an observation.  The field
-        # fit filters on ambiguous, not on these constants.
+        # Compatibility: every produced record is an observation.  Ambiguity
+        # and alias are diagnostics; the field fit admits every domain-kept
+        # record and does not filter on these constants.
         "accepted": True,
         "outlier": False,
     }

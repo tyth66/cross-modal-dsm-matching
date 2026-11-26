@@ -5,8 +5,8 @@ candidate matching and a continuous displacement field.
 
 ## Status
 
-- **Production:** two-stage hard-gated estimator, panel mapping and
-  conservative delivery.
+- **Production:** two-stage estimator with hard delivery gates, panel
+  mapping and conservative delivery.
 - **Research prototype:** all-raw candidate / field joint MAP-EM in
   `registration_algorithms/research/`; not imported by production.
 

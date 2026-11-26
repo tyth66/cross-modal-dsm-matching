@@ -62,7 +62,7 @@ J(x)=J_v(x)\land J_t(x)
 当前按图像面积确定 tile：
 
 \[
-A_t=0.01\,WH
+A_t=0.02\,WH
 \]
 
 \[
@@ -73,7 +73,7 @@ W_t\approx\sqrt{A_t}
 W_s=W_t/2
 \]
 
-像素数取偶数，保证精确 50% 重叠。
+像素数取偶数，保证精确 50% 重叠。若 \(\sqrt{A_t}\) 超过请求上限 \(W_{\max}=40\) m（例如 296 的 2% 对应 41.8 m），则取 \(W_t=W_{\max}\)，实际面积比例相应降低（296 为 1.83%）。
 
 若第一次尝试 accepted 少于 6，则 tile/step 减半重试，最多 3 次；取 accepted 最多的尝试。
 
@@ -194,7 +194,7 @@ C_{vt}-\frac{C_vC_t}{C_m}
 
 整数峰再做抛物线亚像素插值。
 
-### 5.4 候选与 alias 冲突
+### 5.4 候选与 alias 冲突（仅诊断）
 
 前向只保留 prior 窗口内 top-5：
 
@@ -202,7 +202,7 @@ C_{vt}-\frac{C_vC_t}{C_m}
 \|s-\hat s_0\|_2\le R_p
 \]
 
-全局 top-1 用于 alias 冲突：
+全局 top-1 记录 alias 冲突（2026-11-26 起仅诊断，不参与筛选）：
 
 \[
 d_{\rm global}>R_p
@@ -210,7 +210,7 @@ d_{\rm global}>R_p
 \rho_{\rm global}>\rho_{\rm best}+0.05
 \]
 
-### 5.5 二维候选 mode 质量
+### 5.5 二维候选 mode 质量（仅诊断）
 
 前向 top-5 候选为：
 
@@ -297,7 +297,7 @@ c^{(t+1)}=\frac{\sum_j \pi_j w_j(c^{(t)})s_j}
 M_k=\sum_{j\in\mathrm{mode}_k}\pi_j
 \]
 
-歧义判定：
+歧义记录（2026-11-26 起不参与筛选）：
 
 \[
 \text{ambiguous}=
@@ -320,7 +320,7 @@ M_1=\frac{1}{1+e^{-50\Delta\rho}}
 
 当 \(\Delta\rho=0.02\) 时，\(M_1=0.731\)。
 
-若所有候选合并成一个 mode，则 \(M_1=1\)，不判歧义；但“只有一个 mode”仍不等于几何唯一性证明。`margin`、`cc_second`、`separation_m` 继续保留为诊断量。
+若所有候选合并成一个 mode，则 \(M_1=1\)，记为不歧义（仅诊断）；但“只有一个 mode”仍不等于几何唯一性证明。`margin`、`cc_second`、`separation_m` 继续保留为诊断量。
 
 ### 5.6 观测协方差
 
@@ -508,14 +508,13 @@ S=\mathrm{diag}\left(
 
 ## 7. 观测集合
 
-场拟合前，只保留：
+场拟合前只保留二维位移域内的记录：
 
 \[
-\text{accepted}=
-\text{ambiguous}=0
+\text{accepted}=\text{domain-kept}
 \]
 
-域筛选在 accepted 之前执行。
+2026-11-26 起 `ambiguous` 与 `alias_conflict` 仅逐 tile 记录，不再参与筛选；域筛选仍在场拟合之前执行。
 
 ## 8. 场模型
 
@@ -891,10 +890,11 @@ payload 只按：
 |---|---:|
 | 公共网格 \(r\) | 0.1 m |
 | 请求 tile 上限 | 40 m |
-| tile 面积目标 | 图像 1% |
+| tile 面积目标 | 图像 2%（受 40 m 上限约束时取上限） |
 | prior 半径 | 2 m |
 | 旧歧义 margin（诊断） | 0.02 |
-| 候选 mode 质量下限 | 0.73 |
+| 候选 mode 质量下限 | 0.73（仅诊断） |
+| 歧义 / alias 筛选 | 无（仅记录） |
 | 候选 mean-shift 带宽 | 2 px |
 | \(\sigma_0\) | 0.05 m |
 | 位移域 | 二维 KDE + mean-shift |
@@ -942,7 +942,7 @@ payload 只按：
 
 - 不做绝对锚点校正；
 - 不做 V5 原始热像投影；
-- 不做 coherent alias 的完全消解；
+- 不做 coherent alias 的完全消解：2026-11-26 移除歧义/alias 筛选后，仅保留诊断记录；
 - 不做外部几何精度认证；
 - conservative_valid 只表示源、场、目标三态同时成立，不表示真实误差上界。
 

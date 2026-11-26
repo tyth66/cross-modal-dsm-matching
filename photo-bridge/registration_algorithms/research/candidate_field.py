@@ -380,24 +380,28 @@ def _exact_field(records, responsibilities, *, sigma_f_m: float,
     gradient = np.array([[theta[0], -theta[1]], [theta[1], theta[0]]])
     translation = theta[2:4]
     coefficients = np.column_stack([theta[4::2], theta[5::2]])
-    fitted = centered @ gradient.T + translation + kernel @ coefficients
-    residual = effective - fitted
+    # ``field.tiles`` follows the production contract: an entry is an admitted
+    # observation and its residual is the post-similarity residual, so the
+    # boundary model can rebuild d_i = B(p_i-p_c) + t_0 + residual_i.  Storing
+    # the post-field residual here made that reconstruction subtract the RBF
+    # term twice and inflated the boundary correction.
+    similarity = centered @ gradient.T + translation
+    rbf_target = effective - similarity
     tile_mass = responsibilities["tile_mass"]
     tiles = []
     for index, record in enumerate(records):
         item_count = int(counts[index])
         mass = float(tile_mass[index])
-        if mass > 1e-12 and item_count:
-            cc = float(np.sum(q[index, :item_count]
-                             * scores[index, :item_count]) / mass)
-        else:
-            cc = 0.0
+        if mass <= 0.5 or not item_count:
+            continue
+        cc = float(np.sum(q[index, :item_count]
+                         * scores[index, :item_count]) / mass)
         tiles.append({
             "east": float(east[index]),
             "north": float(north[index]),
             "cc": cc,
-            "residual_e": float(residual[index, 0]),
-            "residual_n": float(residual[index, 1]),
+            "residual_e": float(rbf_target[index, 0]),
+            "residual_n": float(rbf_target[index, 1]),
         })
     return RegularizedPlanimetricField(
         tiles=tiles, centers=centers, weights=tile_mass,

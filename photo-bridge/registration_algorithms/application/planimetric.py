@@ -14,10 +14,10 @@ from ..vertical_estimation import component_shifts
 MINIMUM_TILE_PIXELS = 8
 MINIMUM_ACCEPTED_TILES = 6
 MAXIMUM_TILING_ATTEMPTS = 3
-# Tile area target: 1% of the common DSM overlap, with 50% overlap between
+# Tile area target: 2% of the common DSM overlap, with 50% overlap between
 # adjacent tiles.  The resulting tile is quantized to an even pixel count so
 # step = tile / 2 is exact.
-TARGET_TILE_AREA_RATIO = 0.01
+TARGET_TILE_AREA_RATIO = 0.02
 # Field support ratio: 0.30 is the CONFIRMED design ratio (not 0.15). The
 # adaptive formula is max_distance = min(30, max(10, 0.30 * short_edge)), so
 # adaptation only bites when 0.30 * short_edge < 30 m, i.e. short_edge < 100 m.
@@ -158,7 +158,7 @@ def adaptive_field_support(overlap_width_m: float,
 def adaptive_tiling(overlap_width_m: float, overlap_height_m: float,
                     resolution_m: float, requested_tile_m: float,
                     requested_step_m: float) -> TilingPlan:
-    """Choose a tile whose area is 1% of the DSM overlap, at 50% overlap.
+    """Choose a tile whose area is 2% of the DSM overlap, at 50% overlap.
 
     The requested tile remains an upper bound.  The pixel count is rounded to
     an even number so the 50% step is exact after quantization.
@@ -217,8 +217,9 @@ def estimate_planimetric(inputs: PlanimetricInputs) -> PlanimetricResult:
             tile_m, step_m, inputs.ecc_workers,
             prior_radius_m=inputs.prior_radius_m,
             include_boundary=True)
-        accepted_raw = [record for record in records
-                        if not record.get("ambiguous", False)]
+        # Ambiguity/alias are recorded per tile as diagnostics only; the
+        # displacement-domain filter inside register is the only admission gate.
+        accepted_raw = list(records)
         attempts.append({
             "attempt": attempt, "tile_m": tile_m, "step_m": step_m,
             "tile_px": int(round(tile_m / resolution)),
@@ -242,7 +243,7 @@ def estimate_planimetric(inputs: PlanimetricInputs) -> PlanimetricResult:
 
     if best is None or not best[0]:
         raise ValueError(
-            "no usable DSM tiles after ambiguity filtering; "
+            "no usable DSM tiles after filtering; "
             "overlap=({:.1f} x {:.1f} m), tile=({:.2f}..{:.2f} m), "
             "attempts={}".format(
                 overlap_width_m, overlap_height_m, plan.tile_m, tile_m, attempts))

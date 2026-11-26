@@ -1,8 +1,12 @@
 # 当前正式算法（run 296）
 
-更新时间：2026-11-25
+更新时间：2026-11-26
 
 测试：122 passed
+
+2026-11-26 变更（tile）：tile 面积目标 1% → 2%，保留。296 重合区 365.3×238.9 m 按 2% 需 41.8 m，触 40 m 请求上限，实际有效 1.83%；141 为 34.8 m。2% 结果：296 为 170 记录 / 136 accepted / 34 ambiguous，conservative 41,399 点 / 8,273 组件（较 1% −18 组件，target nodata 58 → 76），核长 100 m；141 为 189 / 169 / 20，conservative 26,349 点 / 5,266 组件，核长 87 m。1% 的正式工件保留为历史。（以上为歧义门仍在时的结果。）
+
+2026-11-26 变更（筛选）：移除歧义 / alias 筛选分支，只保留二维位移域作为唯一观测筛选；`ambiguous`、`alias_conflict`、`candidate_mode_*`、`period_m` 仍逐 tile 记录，但只作诊断。无门控 2% 结果：296 为 170 记录 / 170 accepted / 34 ambiguous / 28 域拒绝，conservative 41,400 点 / 8,274 组件，target nodata 75；141 为 189 / 189 / 20 / 27，conservative 26,350 点 / 5,266 组件，target nodata 516。与门控 2% 相比：296 多 34 条观测、组件 +1、最大面板位移变化 0.153 m；141 多 20 条、点 +1、最大变化 0.087 m。
 
 2026-11-25 变更（边界）：① 按切向线性混合相邻两个 bin 的修正量（不再取最近 bin），消除 bin 接缝跳变，296 上接缝最大跳变 1.28 m → 0.011 m；② 四角按到边的距离平方反比混合相邻两条边（不再按最近边硬切换），跨角相邻组件位移差 >5 cm 的对数 43 → 0、最大相邻差 14.7 → 10.0 cm，交付计数不变（41417 点 / 8291 组件）。内部区域（距边 ≥2T）两次修正均为 0。
 
@@ -14,10 +18,10 @@
 
 可见光/热像 DSM
 → 公共米制网格
-→ 1% 面积 tile / 50% 重叠
+→ 2% 面积 tile / 50% 重叠
 → masked ECC
-→ 二维候选 mode 质量 / alias
-→ 二维 KDE + mean-shift 位移域
+→ 二维候选 mode 质量 / alias（仅记录）
+→ 二维 KDE + mean-shift 位移域（唯一筛选）
 → 核心连续场（全局相似 + RBF）
 → 覆盖数归一化
 → 高斯支撑置信度
@@ -30,9 +34,11 @@
 | 项目 | 值 |
 |---|---:|
 | 公共网格 | 0.1 m |
-| tile 面积 | 图像 1% |
-| tile | 29.6 m |
-| step | 14.8 m |
+| tile 面积 | 图像 2% |
+| tile（296） | 40.0 m（触 40 m 上限，实际面积 1.83%） |
+| step（296） | 20.0 m |
+| tile（141） | 34.8 m |
+| step（141） | 17.4 m |
 | 重叠 | 50% |
 
 完整 tile 使用完整窗口；边界 tile 由有效 data 轮廓向内生成，只使用 mask 有效区域。
@@ -46,14 +52,17 @@
 - 99.5% Mahalanobis 椭圆，χ²=10.5966；
 - 协方差特征值下限 0.25 m²；
 - 逐轴 mode / 1.5 m 轴对齐矩形已删除；
+- 这是唯一的观测筛选门：椭圆外的 tile 直接丢弃，`ambiguous`/`alias_conflict` 不再剔除；
 - 输出 center_dx_m、center_dy_m、covariance_m2、semiaxis_m、radius、confidence、estimator、rejected。
 
-### 歧义 / alias
+### 歧义 / alias（仅诊断）
+
+2026-11-26 起不再参与筛选，只逐 tile 记录；场拟合只受位移域限制。
 
 - top-5 候选按 `softmax(50ρ)` 加权；
 - 在候选位移空间做二维 mean-shift，带宽 2 px；
-- 主 mode 质量 `M_1 < 0.73` 且两个 mode 间隔 ≥ `max(1,0.5P)` 时判歧义；
-- `alias_conflict` 保留；
+- 主 mode 质量 `M_1 < 0.73` 且两个 mode 间隔 ≥ `max(1,0.5P)` 时记入 `ambiguous`；
+- `alias_conflict` 继续输出；
 - 输出 candidate_mode_count、candidate_top_mass、candidate_second_mass、candidate_mode_separation_m、candidate_ambiguity；
 - 每个候选还携带 `covariance_px`（归一化逆 Hessian，均值 1 px²），当前仅用于诊断/联合 EM，不参与生产歧义门。
 
@@ -90,14 +99,15 @@ w_i = cc_i · valid_i^1.5 / n_i · s_i
 | IRLS | 4 次 |
 | 鲁棒阈值 | max(3×MAD, 0.5 m) |
 | 离群权重 | 0.2 |
-| RBF 核长 | 74.0 m |
+| RBF 核长 | 100.0 m（296）；87.0 m（141） |
 | RBF ridge | 0.1 |
 | 协方差 GLS | 唯一路径 |
 | 位移域 | 二维 KDE + mean-shift，99.5% |
 | 域协方差下限 | 0.25 m² |
-| 候选 mode 质量下限 | 0.73 |
-| 候选 mean-shift 带宽 | 2 px |
+| 候选 mode 质量下限 | 0.73（仅诊断） |
+| 候选 mean-shift 带宽 | 2 px（仅诊断） |
 | 旧歧义 margin（诊断） | 0.02 |
+| 歧义 / alias 筛选 | 无（仅记录） |
 
 ECC 的 2×2 协方差通过广义加权残差进入 RBF 拟合，是唯一 RBF 权重路径；不再提供标量权重回退。高通已从算法与 CLI 中移除。
 
@@ -107,14 +117,14 @@ ECC 的 2×2 协方差通过广义加权残差进入 RBF 拟合，是唯一 RBF 
 
 S(p) = Σ w_i exp(-||p-p_i||^2/(2(T/2)^2)) / Σ w_i
 
-- T=29.6 m；
-- sigma_support=T/2=14.8 m；
+- T=40.0 m（296）；34.8 m（141）；
+- sigma_support=T/2=20.0 m（296）；17.4 m（141）；
 - 输出 support_confidence；
 - 不设 C_min。
 
 硬支撑：
 
-field_supported = [d_t <= 2T = 59.2 m]
+field_supported = [d_t <= 2T = 80.0 m（296）；69.6 m（141）]
 
 ## 5. 边界修正
 
@@ -132,9 +142,9 @@ r_i=d_i-d_c(p_w,i)
 
 | 参数 | 值 |
 |---|---:|
-| bin | 2T = 59.2 m |
-| 局部半窗 | 2T = 59.2 m |
-| 拟合 taper | 4T = 118.4 m |
+| bin | 2T = 80.0 m（296）；69.6 m（141） |
+| 局部半窗 | 同 bin |
+| 拟合 taper | 4T = 160.0 m（296）；139.2 m（141） |
 | 最小局部 tile | 4 |
 | 局部 ridge | 0.01 |
 | 局部权重 | cc |
@@ -165,29 +175,40 @@ conservative = source_valid AND field_supported AND target_valid
 
 内部 >2T 区域：dd=0，边界修正没有泄漏到内部。
 
+上述验收为 2026-11-25 在 1% tile（T=29.6 m）下的测量；2% 下尚未重做边界留出验收。
+
 ## 7. 正式结果
 
 | 指标 | 值 |
 |---|---:|
 | panels | 8295 |
 | panel_points | 41475 |
-| conservative 点位 | 41419 |
-| conservative 组件 | 8293 |
-| target nodata | 56 |
-| edge band | 59.2 m |
+| conservative 点位 | 41400 |
+| conservative 组件 | 8274 |
+| target nodata | 75 |
+| edge band | 80.0 m |
 | edge tail 点位 | 15430 |
 
-GLS 相对旧标量场的面板中心位移：mean 0.0174 m，P95 0.0496 m，max 0.0680 m；conservative 计数不变。
+1% tile 时代（T=29.6 m）的对应值为 41,419 / 8,293 / 56 / 59.2 m；`edge tail` 统计固定按距边 <40 m 计，因此两种 tile 下相同。
+
+1% 时代 GLS 相对旧标量场的面板中心位移：mean 0.0174 m，P95 0.0496 m，max 0.0680 m；conservative 计数不变。
 
 ## 8. 正式文件
 
-当前 GLS + 无高通重跑：
+当前（2% tile，无歧义/alias 门，2026-11-26 重跑）：
+
+- `outputs/run296_domain_only/visible_to_thermal_mapping/visible_to_thermal_mapping_result.json`
+- `outputs/run296_domain_only/visualizations/296_full_arrays.png`
+- `outputs/run296_domain_only/visualizations/296_visible_vs_thermal.png`
+- 141 对照：`outputs/run277_domain_only/visible_to_thermal_mapping/visible_to_thermal_mapping_result.json`
+- 门控 2% 对照（历史）：`outputs/run296_current_2pct/`、`outputs/run277_tile2pct/`
+
+历史工件（1% tile / GLS / 标量场）：
 
 - `outputs/run296/current_run_gls/visible_to_thermal_mapping/visible_to_thermal_mapping_result.json`
 - `outputs/run296/visualizations_final_v4/296-final-v4_full_arrays.png`
 - `outputs/run296/visualizations_final_v4/296-final-v4_visible_vs_thermal.png`
-
-历史工件（移除前/标量场）：
+- `outputs/run277/visible_to_thermal_mapping/visible_to_thermal_mapping_result.json`（141 的 1% 基线）
 
 - `outputs/run296/final/296_mapping_result.json`
 - `outputs/run296/final/296_panel_mapping.csv`
@@ -218,3 +239,4 @@ GLS 相对旧标量场的面板中心位移：mean 0.0174 m，P95 0.0496 m，max
 4. 全原始候选联合仍是研究原型：精确 M 步、DSM 协方差和 \(\sigma_f\) MAP-MLE 均未完成生产标定；
 5. 边界/外推区域的小后验方差可能主要来自先验，必须与 support 诊断一起解释；
 6. `period_m` 现在按需计算：唯一候选模式不跑额外自相关 FFT，记录为 `None`；只有弱模式且候选间距足够时才计算。
+7. 歧义 / alias 筛选已移除（2026-11-26）：coherent alias 不再有显式保护，只靠位移域与鲁棒场拟合；`ambiguous`/`alias_conflict` 仅作诊断。

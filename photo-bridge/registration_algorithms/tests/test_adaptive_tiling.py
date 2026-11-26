@@ -3,6 +3,7 @@ import pytest
 from registration_algorithms.application import (
     PlanimetricInputs, adaptive_field_support, adaptive_tiling, estimate_planimetric,
 )
+from registration_algorithms.application.planimetric import TARGET_TILE_AREA_RATIO
 
 
 def test_adaptive_field_support_keeps_baseline_scale():
@@ -38,20 +39,20 @@ def test_adaptive_field_support_has_floor():
     assert plan.max_distance_m == pytest.approx(10.0)
 
 
-def test_adaptive_tiling_uses_one_percent_area():
+def test_adaptive_tiling_matches_target_area_for_small_station():
     plan = adaptive_tiling(98.7, 52.2, 0.1, 40.0, 20.0)
     assert plan.tile_m < 40.0
     assert plan.tile_m * plan.tile_m / (98.7 * 52.2) == pytest.approx(
-        0.01, abs=0.0002)
+        TARGET_TILE_AREA_RATIO, abs=0.0002)
     assert plan.step_m == pytest.approx(plan.tile_m / 2.0)
     assert plan.tile_px >= 8
     assert plan.step_px < plan.tile_px
 
 
-def test_adaptive_tiling_uses_one_percent_for_large_station():
+def test_adaptive_tiling_matches_target_area_for_large_station():
     plan = adaptive_tiling(202.0, 299.1, 0.1, 40.0, 20.0)
     assert plan.tile_m * plan.tile_m / (202.0 * 299.1) == pytest.approx(
-        0.01, abs=0.0002)
+        TARGET_TILE_AREA_RATIO, abs=0.0002)
     assert plan.step_m == pytest.approx(plan.tile_m / 2.0)
     assert plan.tile_px % 2 == 0
     assert plan.step_px == plan.tile_px // 2
