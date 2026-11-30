@@ -12,9 +12,15 @@ import rasterio
 from rasterio.transform import from_origin
 
 from registration_algorithms.application import (
-    FieldSupportPlan, FinalPipelineInputs, TilingPlan,
+    FieldSupportPlan, FinalPipelineInputs, PlanimetricInputs, TilingPlan,
 )
 from registration_algorithms.application import final_pipeline as module
+
+
+def _planimetric_inputs(thermal_dsm):
+    return PlanimetricInputs(visible_dsm=Path("visible_dsm.tif"),
+                             thermal_dsm=thermal_dsm,
+                             visible_world={"panels": []})
 
 
 def _pipeline_module():
@@ -39,6 +45,7 @@ def _planimetric_result():
             requested_max_distance_m=30.0),
         attempts=({"attempt": 1, "tile_m": 40.0, "step_m": 20.0},
                   {"attempt": 2, "tile_m": 20.0, "step_m": 10.0}),
+        structure=None,
     )
 
 
@@ -94,7 +101,7 @@ def test_final_pipeline_runs_two_stages_in_memory(monkeypatch, tmp_path):
     output = tmp_path / "final.json"
     result = module.run_final_pipeline(FinalPipelineInputs(
         world={"panels": [{"panel_id": "p0"}]},
-        planimetric=SimpleNamespace(thermal_dsm=tmp_path / "thermal_dsm.tif"),
+        planimetric=_planimetric_inputs(tmp_path / "thermal_dsm.tif"),
         visible_ortho=tmp_path / "visible_ortho.tif",
         thermal_ortho=tmp_path / "thermal_ortho.tif",
         output_json=output,
@@ -130,7 +137,7 @@ def test_final_pipeline_payload_carries_planimetric_provenance(monkeypatch,
     monkeypatch.setattr(module, "compute_mapping", lambda inputs: computation)
     output = tmp_path / "final.json"
     result = module.run_final_pipeline(FinalPipelineInputs(
-        world={"panels": []}, planimetric=SimpleNamespace(thermal_dsm=tmp_path / "dsm.tif"),
+        world={"panels": []}, planimetric=_planimetric_inputs(tmp_path / "dsm.tif"),
         visible_ortho=tmp_path / "v.tif", thermal_ortho=tmp_path / "t.tif",
         output_json=output))
 
@@ -190,7 +197,7 @@ def test_production_coverage_uses_thermal_dsm_on_its_native_grid(monkeypatch, tm
     monkeypatch.setattr(module, "estimate_planimetric", lambda inputs: estimation)
     output = tmp_path / "final.json"
     result = module.run_final_pipeline(FinalPipelineInputs(
-        world=world, planimetric=SimpleNamespace(thermal_dsm=thermal_dsm),
+        world=world, planimetric=_planimetric_inputs(thermal_dsm),
         visible_ortho=visible_ortho, thermal_ortho=thermal_ortho, output_json=output,
         grid_step=2))
 

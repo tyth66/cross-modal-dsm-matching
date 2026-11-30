@@ -36,6 +36,10 @@ DISPLACEMENT_DOMAIN_MIN_CLUSTER = 6
 DISPLACEMENT_DOMAIN_MAD_FLOOR_M = 0.15
 DISPLACEMENT_DOMAIN_COVARIANCE_FLOOR_M2 = 0.25
 DISPLACEMENT_DOMAIN_SEED_GRID = 7
+# Candidate pool kept for native-ortho structure re-selection.  The five
+# ECC peaks used by the field are too few: the component-consistent peak can
+# rank below them on a periodic array.
+STRUCTURE_CANDIDATE_LIMIT = 24
 
 
 def load_grid(visible: Path, thermal: Path, resolution: float,
@@ -126,7 +130,7 @@ def _register_tile(visible, thermal, joint, transform, resolution,
                    tile: int, row: int, column: int, top: int, left: int,
                    prior_radius_m: float = 2.0,
                    min_valid_fraction: float = 0.5,
-                   covariance_fn=None):
+                   covariance_fn=None, structure_candidates: bool = False):
     """Register one tile and return it as an observation.
 
     The ECC search is computed over the candidate-dependent common mask, not
@@ -177,6 +181,15 @@ def _register_tile(visible, thermal, joint, transform, resolution,
     else:
         global_separation_m = 0.0
         global_cc = float("nan")
+    structure_pool = []
+    if structure_candidates:
+        extended = masked_ecc_candidates(
+            first, second, mask, resolution, top_k=STRUCTURE_CANDIDATE_LIMIT,
+            prior=prior, radius_px=radius_px, surface=surface, peaks=peaks)
+        structure_pool = [{"dx_m": float(item["sx"] * resolution),
+                           "dy_m": float(-item["sy"] * resolution),
+                           "covariance_px": item["covariance_px"]}
+                          for item in extended]
     alias_conflict = bool(
         np.isfinite(global_cc)
         and global_separation_m > radius_px * resolution
@@ -206,6 +219,13 @@ def _register_tile(visible, thermal, joint, transform, resolution,
         mode_quality["top_mass"] < CANDIDATE_MODE_MASS_MIN
         and mode_quality["mode_separation_m"] >= separation_threshold)
     ambiguous = bool(candidate_ambiguous or alias_conflict)
+    # A peak sitting on the prior search boundary is not a local maximum of the
+    # residual surface: the true displacement may lie outside the searched disk,
+    # so the tile cannot be used as same-component evidence without another
+    # observation.  It is still a displacement observation for the field.
+    search_distance_px = float(np.hypot(best["sx"] - prior[0],
+                                         best["sy"] - prior[1]))
+    search_boundary = bool(search_distance_px >= radius_px - 1.0)
     if mode_quality["top_mass"] >= CANDIDATE_MODE_MASS_MIN:
         uniqueness = float(np.clip(
             (mode_quality["top_mass"] - CANDIDATE_MODE_MASS_MIN)
@@ -254,6 +274,7 @@ def _register_tile(visible, thermal, joint, transform, resolution,
         "cc_second": float(forward[1]["cc"]) if len(forward) > 1 else float(best["cc"]),
         "candidate_count": len(forward),
         "candidates": forward,
+        "structure_candidates": structure_pool,
         "candidate_mode_count": int(mode_quality["mode_count"]),
         "candidate_top_mass": float(mode_quality["top_mass"]),
         "candidate_second_mass": float(mode_quality["second_mass"]),
@@ -266,6 +287,9 @@ def _register_tile(visible, thermal, joint, transform, resolution,
         "competing_separation_m": competing_separation_m,
         "period_m": (float(period_m) if period_m is not None else None),
         "ambiguous": ambiguous,
+        "search_distance_m": float(search_distance_px * resolution),
+        "search_boundary": search_boundary,
+        "candidate_unambiguous": bool(not ambiguous and not search_boundary),
         "sigma_e": sigma_e,
         "sigma_n": sigma_n,
         "sigma_en": sigma_en,
@@ -417,11 +441,21 @@ def displacement_domain(records) -> dict:
 
 
 def apply_displacement_domain(records):
-    """Discard observations outside the joint 2-D drift ellipse."""
+    """Discard observations outside the joint 2-D drift ellipse.
+
+    The ellipse is estimated from observations without a competing candidate
+    mode or a search-boundary peak when enough exist: a domain fitted to the
+    contested peaks themselves widens with them and stops discriminating.
+    Every observation is then tested against that cleaner drift mode.
+    """
     records = list(records)
     measured = [record for record in records
                 if np.isfinite(record["dx_m"]) and np.isfinite(record["dy_m"])]
-    domain = displacement_domain(measured)
+    clean = [record for record in measured
+             if record.get("candidate_unambiguous", True)]
+    domain_records = (clean if len(clean) >= DISPLACEMENT_DOMAIN_MIN_OBSERVATIONS
+                      else measured)
+    domain = displacement_domain(domain_records)
     points = np.asarray([[record["dx_m"], record["dy_m"]]
                          for record in measured], float)
     if len(points):
@@ -434,7 +468,9 @@ def apply_displacement_domain(records):
                 if value <= domain["radius"] ** 2]
     else:
         kept = []
-    return kept, {**domain, "rejected": len(records) - len(kept)}
+    return kept, {**domain, "rejected": len(records) - len(kept),
+                   "domain_observations": len(domain_records),
+                   "uncontested_observations": len(clean)}
 
 
 
@@ -516,7 +552,8 @@ def _edge_tasks(height, width, tile, step, pad):
 def register(visible, thermal, joint, transform, resolution,
              tile_m: float, step_m: float, workers: int = 1,
              prior_radius_m: float = 2.0, include_boundary: bool = False,
-             apply_domain: bool = True, covariance_fn=None):
+             apply_domain: bool = True, covariance_fn=None,
+             structure_candidates: bool = False):
     tile = int(round(tile_m / resolution))
     step = int(round(step_m / resolution))
     height, width = joint.shape
@@ -536,7 +573,8 @@ def register(visible, thermal, joint, transform, resolution,
         return _register_tile(visible, thermal, joint, transform,
                               resolution, tile, row, column, top, left,
                               prior_radius_m=prior_radius_m,
-                              covariance_fn=covariance_fn)
+                              covariance_fn=covariance_fn,
+                              structure_candidates=structure_candidates)
     workers = max(1, int(workers))
     if workers > 1 and len(tasks) > 1:
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -552,7 +590,8 @@ def register(visible, thermal, joint, transform, resolution,
                     visible, thermal, joint, transform, resolution,
                     tile, 0, 0, task["top"], task["left"],
                     prior_radius_m=prior_radius_m, min_valid_fraction=0.50,
-                    covariance_fn=covariance_fn)
+                    covariance_fn=covariance_fn,
+                    structure_candidates=structure_candidates)
                 if record is None:
                     return None
                 sample = transform * (task["sample_x"] + 0.5,
@@ -585,7 +624,8 @@ def register(visible, thermal, joint, transform, resolution,
                     padded_visible, padded_thermal, padded_joint,
                     padded_transform, resolution, tile, 0, 0, top, left,
                     prior_radius_m=prior_radius_m, min_valid_fraction=0.25,
-                    covariance_fn=covariance_fn)
+                    covariance_fn=covariance_fn,
+                    structure_candidates=structure_candidates)
             if workers > 1 and len(edge_tasks) > 1:
                 with ThreadPoolExecutor(max_workers=workers) as pool:
                     edge_results = list(pool.map(process_edge, edge_tasks))

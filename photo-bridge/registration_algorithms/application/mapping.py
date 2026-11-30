@@ -17,7 +17,7 @@ from rasterio.windows import Window
 from ..dsm_sampling import dsm_pixels
 from ..forward_mapping import grid_mapping, panel_points
 from ..io_utils import stats
-from ..residual_model import PlanimetricField
+from ..residual_model import PlanimetricField, SUPPORT_CLASS_NAMES
 
 
 @dataclass(frozen=True)
@@ -128,6 +128,22 @@ def compute_mapping(inputs: MappingInputs) -> MappingComputation:
     all_original_nodata_panel_ids = np.flatnonzero(
         (counts == 5) & (naive_counts == 0))
     edge_mask = edge_distance < 40.0
+    panel_support_class = {}
+    candidate_unambiguous_ids = set()
+    center_sigma = []
+    for row in panel_rows:
+        if not row["valid"]:
+            continue
+        panel_id = row["panel_id"]
+        if panel_id not in panel_support_class:
+            panel_support_class[panel_id] = row["component_support_class"]
+        if row["component_candidate_unambiguous"]:
+            candidate_unambiguous_ids.add(panel_id)
+        if row["point"] == "center":
+            center_sigma.append(row["component_position_sigma_m"])
+    support_counts = {
+        name: sum(1 for value in panel_support_class.values() if value == name)
+        for name in SUPPORT_CLASS_NAMES}
     valid_grid = grid["valid"]
     panel_mask = grid["panel_mask"]
     grid_size = int(grid.get("grid_points", len(grid.get("east", []))))
@@ -149,6 +165,9 @@ def compute_mapping(inputs: MappingInputs) -> MappingComputation:
         "panel_ids_conservative_valid": len(conservative_panel_ids),
         "panel_ids_all_original_nodata": len(all_original_nodata_panel_ids),
         "panel_ids_incomplete": int(np.count_nonzero(counts != 5)),
+        "panel_ids_by_support_class": support_counts,
+        "panel_ids_candidate_unambiguous": len(candidate_unambiguous_ids),
+        "panel_position_sigma_m": stats(np.asarray(center_sigma, float)),
         "edge_band_m": 2.0 * float(getattr(field, "tile_m", 20.0)),
         "edge_tail_points": int(edge_tail[edge_mask].sum()),
         "grid_edge_tail_points": int(np.count_nonzero(grid.get("edge_tail_applied", []))),

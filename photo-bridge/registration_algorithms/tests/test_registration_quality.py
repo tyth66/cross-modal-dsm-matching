@@ -112,6 +112,30 @@ def test_displacement_domain_keeps_ellipse_floor_for_compact_station():
     assert stats["rejected"] == 0
 
 
+def test_domain_is_estimated_from_uncontested_observations():
+    # A tight cluster of contested peaks can capture the KDE mode and widen
+    # the ellipse around itself, so the drift domain must come from the
+    # observations that have no competing candidate mode.
+    clean = [{"dx_m": 0.5 + 0.1 * ((index % 5) - 2),
+              "dy_m": 0.2 + 0.1 * ((index // 5) - 2),
+              "candidate_unambiguous": True} for index in range(20)]
+    contested = [{"dx_m": 2.5, "dy_m": 0.2, "candidate_unambiguous": False}
+                 for _ in range(6)]
+
+    kept, stats = apply_displacement_domain(clean + contested)
+    assert stats["domain_observations"] == len(clean)
+    assert stats["uncontested_observations"] == len(clean)
+    assert len(kept) == len(clean)
+    assert stats["center_dx_m"] == pytest.approx(0.5, abs=0.1)
+
+    # Without the evidence the tight cluster becomes the mode at 2.5 m.
+    plain = [{key: value for key, value in row.items()
+              if key != "candidate_unambiguous"} for row in clean + contested]
+    _, plain_stats = apply_displacement_domain(plain)
+    assert plain_stats["domain_observations"] == len(plain)
+    assert plain_stats["center_dx_m"] == pytest.approx(2.5, abs=0.1)
+
+
 def test_nan_displacement_is_rejected_without_poisoning_the_domain():
     # A single non-finite measurement must not turn the median/MAD (and hence
     # the whole domain) into NaN: that rejected every record instead of one.
@@ -224,4 +248,3 @@ def test_pixel_covariance_to_world_flips_cross_term():
     assert covariance_en[1, 1] == pytest.approx(0.09)
     assert covariance_en[0, 1] == pytest.approx(-0.01)
     assert covariance_en[1, 0] == pytest.approx(-0.01)
-

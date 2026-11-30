@@ -13,6 +13,10 @@ DEFAULT_BAND_M = 40.0
 DEFAULT_BIN_M = 50.0
 MIN_LOCAL_TILES = 4
 DEFAULT_RIDGE = 0.01
+# A bin whose local model cannot explain its own observations is extrapolating
+# noise, not an edge trend.  P90 is used instead of a robust scale so a few
+# large residuals (re-selected tiles, aliased peaks) still count.
+MAX_LOCAL_FIT_ERROR_M = 0.50
 
 _NORMALS = np.array([[-1.0, 0.0], [1.0, 0.0],
                      [0.0, -1.0], [0.0, 1.0]])
@@ -76,6 +80,12 @@ def _tile_data(field):
     tiles = getattr(field, "tiles", None)
     if not tiles:
         return None
+    # A structurally re-selected tile describes the field, not the systematic
+    # edge bias this model extrapolates; its jump must not tilt the local trend.
+    reranked = any(bool(tile.get("reranked", False)) for tile in tiles)
+    tiles = [tile for tile in tiles if not tile.get("reranked", False)]
+    if not tiles:
+        return None
     centers = np.column_stack([
         [float(tile["east"]) for tile in tiles],
         [float(tile["north"]) for tile in tiles],
@@ -89,14 +99,14 @@ def _tile_data(field):
     centered = centers - np.asarray(field.center, float)
     delta = centered @ gradient.T + translation + residual
     weights = np.asarray([float(tile.get("cc", 1.0)) for tile in tiles], float)
-    return centers, delta, weights
+    return centers, delta, weights, reranked
 
 
 def _fit_local(field, bounds):
     data = _tile_data(field)
     if data is None:
         return []
-    centers, delta, weights = data
+    centers, delta, weights, reranked = data
     side, inward = _geometry(centers[:, 0], centers[:, 1], bounds)
     base_e, base_n, _, _ = field.evaluate(centers[:, 0], centers[:, 1])
     residual = delta - np.column_stack([base_e, base_n])
@@ -134,6 +144,11 @@ def _fit_local(field, bounds):
             coefficients = np.linalg.lstsq(
                 augmented, np.concatenate([target, np.zeros(6)]),
                 rcond=None)[0]
+            error = residual[selected].ravel() - local_features @ coefficients
+            magnitude = np.hypot(error[0::2], error[1::2])
+            if (reranked
+                    and float(np.percentile(magnitude, 90)) > MAX_LOCAL_FIT_ERROR_M):
+                continue
             fits.append({
                 "side": index, "center": float(center),
                 "coefficients": coefficients,

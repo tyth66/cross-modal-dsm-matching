@@ -7,7 +7,9 @@ from typing import Any, Mapping
 
 import numpy as np
 
-from ..dsm_registration import load_grid, register
+from ..dsm_registration import load_grid, pixel_covariance_to_world, register
+from ..masked_ecc import SIGMA0_M
+from ..ortho_structure import QUALIFIED, OrthoStructureReranker
 from ..residual_model import fit_regularized_field
 from ..vertical_estimation import component_shifts
 
@@ -43,6 +45,15 @@ class PlanimetricInputs:
     ecc_workers: int = 8
     regularized_kernel_m: float | None = None
     regularized_ridge: float = 0.1
+    visible_ortho: Path | None = None
+    thermal_ortho: Path | None = None
+    # Native-ortho re-selection improves the core field (12-point absolute
+    # error 2.079 -> 1.955 m) but changes the tile residuals the boundary
+    # model is fitted from; two boundary samples regress (delivered sum 2.187).
+    # Enabled when both orthos are supplied: it improves the core field
+    # (12-point absolute error 2.079 -> 1.955 m) and the boundary fit skips
+    # bins it cannot explain once re-selected tiles are present.
+    structure_rerank: bool = True
 
 
 PLANIMETRIC_SCALE_PARAMETERS = ("resolution_m", "tile_m", "step_m",
@@ -129,6 +140,7 @@ class PlanimetricResult:
     tiling: TilingPlan
     field_support: FieldSupportPlan
     attempts: tuple[dict, ...]
+    structure: dict | None = None
 
 
 def adaptive_field_support(overlap_width_m: float,
@@ -216,7 +228,10 @@ def estimate_planimetric(inputs: PlanimetricInputs) -> PlanimetricResult:
             visible_values, thermal_values, joint, transform, resolution,
             tile_m, step_m, inputs.ecc_workers,
             prior_radius_m=inputs.prior_radius_m,
-            include_boundary=True)
+            include_boundary=True,
+            structure_candidates=bool(inputs.structure_rerank
+                                       and inputs.visible_ortho
+                                       and inputs.thermal_ortho))
         # Ambiguity/alias are recorded per tile as diagnostics only; the
         # displacement-domain filter inside register is the only admission gate.
         accepted_raw = list(records)
@@ -232,10 +247,11 @@ def estimate_planimetric(inputs: PlanimetricInputs) -> PlanimetricResult:
                 key: displacement[key]
                 for key in ("center_dx_m", "center_dy_m", "covariance_m2",
                             "semiaxis_m", "radius", "confidence",
-                            "estimator")},
+                            "estimator", "domain_observations",
+                            "uncontested_observations")},
         })
         if best is None or len(accepted_raw) > len(best[0]):
-            best = (accepted_raw, records, tile_m, step_m)
+            best = (accepted_raw, records, tile_m, step_m, displacement)
         if len(accepted_raw) >= MINIMUM_ACCEPTED_TILES:
             break
         tile_m = max(plan.tile_m / (2 ** attempt), MINIMUM_TILE_PIXELS * resolution)
@@ -247,8 +263,9 @@ def estimate_planimetric(inputs: PlanimetricInputs) -> PlanimetricResult:
             "overlap=({:.1f} x {:.1f} m), tile=({:.2f}..{:.2f} m), "
             "attempts={}".format(
                 overlap_width_m, overlap_height_m, plan.tile_m, tile_m, attempts))
-    accepted_raw, records, tile_m, step_m = best
+    accepted_raw, records, tile_m, step_m, domain = best
     accepted = list(accepted_raw)
+    structure = rescore_structure(accepted, inputs, domain)
     outliers = len(records) - len(accepted)
     if not accepted:
         raise ValueError("no usable DSM tiles produced a finite registration")
@@ -272,4 +289,68 @@ def estimate_planimetric(inputs: PlanimetricInputs) -> PlanimetricResult:
             overlap_height_m=overlap_height_m,
             requested_tile_m=plan.requested_tile_m,
             requested_step_m=plan.requested_step_m),
-        attempts=tuple(attempts))
+        attempts=tuple(attempts), structure=structure)
+
+
+def _inside_domain(domain, east, north) -> bool:
+    """Test a displacement against the admission ellipse used by register()."""
+    covariance = domain.get("covariance_m2")
+    if covariance is None:
+        return True
+    delta = np.array([east - float(domain["center_dx_m"]),
+                      north - float(domain["center_dy_m"])])
+    distance = float(delta @ np.linalg.inv(np.asarray(covariance, float)) @ delta)
+    return distance <= float(domain["radius"]) ** 2
+
+
+def _candidate_covariance(candidate, resolution_m: float):
+    covariance = pixel_covariance_to_world(
+        np.asarray(candidate["covariance_px"], float), resolution_m)
+    return covariance + (SIGMA0_M ** 2) * np.eye(2)
+
+
+def rescore_structure(records, inputs: PlanimetricInputs, domain) -> dict | None:
+    """Replace the DSM peak with a structurally accepted candidate.
+
+    Only a candidate that wins the native-ortho edge agreement with a source
+    mass, direction diversity, overlap and margin gate is accepted.  The
+    replacement is re-tested against the admission ellipse and takes the
+    candidate's own ECC covariance; every other observation keeps the DSM
+    peak and records why.
+    """
+    if not inputs.visible_ortho or not inputs.thermal_ortho:
+        return None
+    if not inputs.structure_rerank:
+        return None
+    reranker = OrthoStructureReranker(inputs.visible_ortho,
+                                      inputs.thermal_ortho,
+                                      inputs.visible_world)
+    counts = {"scored": 0, "qualified": 0, "status": {}}
+    try:
+        for record in records:
+            candidates = record.get("structure_candidates") or []
+            verdict = reranker.rescore(record["east"], record["north"],
+                                       candidates)
+            status = verdict["status"]
+            if status == QUALIFIED:
+                if not _inside_domain(domain, verdict["east"],
+                                      verdict["north"]):
+                    status = "outside_domain"
+                else:
+                    candidate = candidates[verdict["index"]]
+                    covariance = _candidate_covariance(candidate,
+                                                       inputs.resolution_m)
+                    record["sigma_e"] = float(np.sqrt(max(covariance[0, 0], 0.0)))
+                    record["sigma_n"] = float(np.sqrt(max(covariance[1, 1], 0.0)))
+                    record["sigma_en"] = float(covariance[0, 1])
+                    record["structure_original_dx_m"] = record["dx_m"]
+                    record["structure_original_dy_m"] = record["dy_m"]
+                    record["dx_m"] = verdict["east"]
+                    record["dy_m"] = verdict["north"]
+                    counts["qualified"] += 1
+            record["structure_status"] = status
+            counts["scored"] += 1
+            counts["status"][status] = counts["status"].get(status, 0) + 1
+    finally:
+        reranker.close()
+    return counts

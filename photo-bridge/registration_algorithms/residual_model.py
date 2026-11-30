@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Iterable
 
 import numpy as np
-from scipy.spatial import cKDTree
+from scipy.spatial import ConvexHull, QhullError, cKDTree
 from scipy.spatial.distance import cdist
 
 
@@ -50,6 +50,39 @@ class PlanimetricField:
 
 REGULARIZED_FIELD_TYPE = "similarity_regularized_rbf/v1"
 
+
+
+# Support classes describe how far a query sits from the fitted evidence, not
+# how accurate the displacement is.  A point inside the observation hull can
+# still be wrong; a point outside it is extrapolated by definition.
+SUPPORT_INTERIOR = 0
+SUPPORT_EDGE = 1
+SUPPORT_EXTRAPOLATED = 2
+SUPPORT_UNSUPPORTED = 3
+SUPPORT_CLASS_NAMES = ("interior", "edge", "extrapolated", "unsupported")
+
+# Half a tile is the footprint radius of one observation centre: a query
+# within that distance of the hull edge is still covered by an observation.
+SUPPORT_EDGE_TILES = 0.5
+
+
+def support_class(hull_margin_m, nearest_m, tile_m: float,
+                  max_distance_m: float) -> np.ndarray:
+    """Classify query support from hull margin and nearest observation.
+
+    interior: inside the observation hull;
+    edge: outside the hull but within half a tile footprint;
+    extrapolated: further outside the hull;
+    unsupported: no observation within the field support distance.
+    """
+    hull_margin_m = np.asarray(hull_margin_m, float)
+    nearest_m = np.asarray(nearest_m, float)
+    footprint = max(float(SUPPORT_EDGE_TILES) * float(tile_m), 1e-6)
+    classes = np.full(len(hull_margin_m), SUPPORT_INTERIOR, np.int8)
+    classes[hull_margin_m > 0.0] = SUPPORT_EDGE
+    classes[hull_margin_m > footprint] = SUPPORT_EXTRAPOLATED
+    classes[nearest_m > float(max_distance_m)] = SUPPORT_UNSUPPORTED
+    return classes
 
 
 def _coverage_weight_scale(centers: np.ndarray, tile_m: float) -> np.ndarray:
@@ -239,6 +272,9 @@ def fit_regularized_field(rows: Iterable[dict], tile_m: float,
     tiles = [{
         "east": float(east[i]), "north": float(north[i]), "cc": float(cc_raw[i]),
         "residual_e": float(residual[i, 0]), "residual_n": float(residual[i, 1]),
+        "sigma_m": float(np.hypot(rows[i]["sigma_e"], rows[i]["sigma_n"])),
+        "unambiguous": bool(rows[i].get("candidate_unambiguous", True)),
+        "reranked": bool(rows[i].get("structure_status") == "qualified"),
     } for i in range(len(rows))]
     return RegularizedPlanimetricField(
         tiles=tiles, centers=centers, weights=fit_weights,
@@ -254,6 +290,8 @@ class RegularizedPlanimetricField(PlanimetricField):
     # 50k points keeps the per-chunk NxM kernel under ~125 MB at N~300
     # tile centres; 100k/250k trade peak RSS for a few seconds of latency.
     EVALUATION_CHUNK = 50_000
+    # Diagnostics hold two kernels per block; 4k keeps that under ~50 MB.
+    DIAGNOSTIC_CHUNK = 4_096
 
     def __init__(self, tiles, centers, weights, coefficients,
                  displacement_gradient, translation, center,
@@ -276,6 +314,19 @@ class RegularizedPlanimetricField(PlanimetricField):
         self.max_distance_m = float(max_distance_m)
         self.tile_m = float(tile_m) if tile_m else self.kernel_length_m / 2.5
         self.tree = cKDTree(np.column_stack([self.east, self.north])) if len(self.east) else None
+        self.residual_magnitude = np.hypot(self.residual_e, self.residual_n)
+        self.residual_scale_m = (float(np.median(self.residual_magnitude))
+                                 if len(self.residual_magnitude) else 0.0)
+        self.unambiguous = np.asarray(
+            [bool(tile.get("unambiguous", True)) for tile in self.tiles], float)
+        self.hull = None
+        if len(self.centers) >= 3:
+            try:
+                self.hull = ConvexHull(self.centers)
+            except QhullError:
+                # Degenerate (collinear) observation centres have no area to
+                # interpolate over; support then falls back to nearest distance.
+                self.hull = None
 
     @property
     def matrix(self):
@@ -435,6 +486,136 @@ class RegularizedPlanimetricField(PlanimetricField):
             "nearest_m": nearest,
         }
 
+    def support_geometry(self, east, north):
+        """Signed hull margin (positive outside) and nearest observation."""
+        points = np.column_stack([np.asarray(east, float),
+                                  np.asarray(north, float)])
+        if self.tree is None or len(points) == 0:
+            nearest = np.full(len(points), np.inf)
+        else:
+            nearest, _ = self.tree.query(points, k=1)
+        if self.hull is None:
+            margin = self._degenerate_margin(points)
+        else:
+            margin = self._hull_margin(points)
+        return margin, nearest
+
+    def _degenerate_margin(self, points):
+        """Signed margin when the centres have no 2-D hull (collinear).
+
+        Support for a line-shaped observation set is the perpendicular
+        distance to that line, so off-line queries are not called interior.
+        """
+        if len(self.centers) == 0:
+            return np.full(len(points), np.inf)
+        if len(self.centers) == 1:
+            return np.linalg.norm(points - self.centers[0], axis=1)
+        mean = self.centers.mean(axis=0)
+        axis = np.linalg.svd(self.centers - mean, full_matrices=False)[2][0]
+        offsets = points - mean
+        along = offsets @ axis
+        perpendicular = offsets - np.outer(along, axis)
+        return np.linalg.norm(perpendicular, axis=1)
+
+    def _hull_margin(self, points):
+        equations = self.hull.equations
+        inside = np.all(points @ equations[:, :2].T + equations[:, 2] <= 1e-9,
+                        axis=1)
+        vertices = self.centers[self.hull.vertices]
+        starts = vertices
+        segments = np.roll(vertices, -1, axis=0) - starts
+        length2 = np.maximum(np.einsum("ij,ij->i", segments, segments), 1e-12)
+        offset = points[:, None, :] - starts[None, :, :]
+        fraction = np.clip(
+            np.einsum("qij,ij->qi", offset, segments) / length2[None, :],
+            0.0, 1.0)
+        projected = starts[None, :, :] + fraction[:, :, None] * segments[None, :, :]
+        distance = np.linalg.norm(points[:, None, :] - projected,
+                                  axis=2).min(axis=1)
+        return np.where(inside, -distance, distance)
+
+    def diagnostics(self, east, north, workers: int = 1):
+        """Displacement plus support, uncertainty and candidate evidence.
+
+        ``position_sigma_m`` is an uncertainty budget, not a calibrated
+        confidence interval: the station's residual scatter divided by the
+        local effective observation count, combined with the same scatter
+        applied to the distance a query sits outside the observation hull.
+        """
+        east = np.asarray(east, float)
+        north = np.asarray(north, float)
+        size = len(east)
+        margin, nearest = self.support_geometry(east, north)
+        result = {
+            "delta_e": np.empty(size, float),
+            "delta_n": np.empty(size, float),
+            "weight": np.empty(size, float),
+            "nearest": nearest,
+            "support_confidence": np.empty(size, float),
+            "hull_margin_m": margin,
+            "effective_count": np.empty(size, float),
+            "unambiguous_fraction": np.empty(size, float),
+            "position_sigma_m": np.empty(size, float),
+            "support_class": support_class(margin, nearest, self.tile_m,
+                                            self.max_distance_m),
+        }
+        if size == 0:
+            return result
+        blocks = [(start, min(start + self.DIAGNOSTIC_CHUNK, size))
+                  for start in range(0, size, self.DIAGNOSTIC_CHUNK)]
+
+        def run(block):
+            start, stop = block
+            return self._diagnostic_chunk(east[start:stop], north[start:stop])
+
+        if workers > 1 and len(blocks) > 1:
+            with ThreadPoolExecutor(max_workers=min(workers, len(blocks))) as pool:
+                values = list(pool.map(run, blocks))
+        else:
+            values = [run(block) for block in blocks]
+        for (start, stop), chunk in zip(blocks, values):
+            for key, value in chunk.items():
+                result[key][start:stop] = value
+        outside = np.maximum(margin, 0.0)
+        span = max(self.max_distance_m, 1e-6)
+        noise_term = self.residual_scale_m / np.sqrt(
+            np.maximum(result["effective_count"], 1.0))
+        extrapolation = self.residual_scale_m * np.clip(outside / span, 0.0, 1.0)
+        result["position_sigma_m"] = np.hypot(noise_term, extrapolation)
+        return result
+
+    def _diagnostic_chunk(self, east, north):
+        points = np.column_stack([east, north])
+        centered = points - self.center
+        displacement = centered @ self.displacement_gradient.T + self.translation
+        size = len(points)
+        if not len(self.centers):
+            return {
+                "delta_e": displacement[:, 0], "delta_n": displacement[:, 1],
+                "weight": np.zeros(size, float),
+                "support_confidence": np.zeros(size, float),
+                "effective_count": np.zeros(size, float),
+                "unambiguous_fraction": np.zeros(size, float),
+            }
+        squared = cdist(points, self.centers, "sqeuclidean")
+        kernel = np.exp(-0.5 * squared / (self.kernel_length_m ** 2))
+        delta = displacement + kernel @ self.coefficients
+        support_sigma = max(self.tile_m / 2.0, 1e-6)
+        weighted = np.exp(-0.5 * squared / (support_sigma ** 2)) * self.weights[None, :]
+        total = weighted.sum(axis=1)
+        total_sq = (weighted * weighted).sum(axis=1)
+        effective = np.divide(total * total, total_sq,
+                              out=np.zeros(size, float), where=total_sq > 0.0)
+        unambiguous = np.divide(weighted @ self.unambiguous, total,
+                                out=np.zeros(size, float), where=total > 0.0)
+        return {
+            "delta_e": delta[:, 0], "delta_n": delta[:, 1],
+            "weight": kernel.sum(axis=1) / len(self.centers),
+            "support_confidence": total / max(float(self.weights.sum()), 1e-12),
+            "effective_count": effective,
+            "unambiguous_fraction": unambiguous,
+        }
+
     def evaluate(self, east, north, workers: int = 1):
         east = np.asarray(east, float)
         north = np.asarray(north, float)
@@ -501,6 +682,3 @@ class RegularizedPlanimetricField(PlanimetricField):
         if include_support:
             return delta[:, 0], delta[:, 1], density, support
         return delta[:, 0], delta[:, 1], density
-
-
-

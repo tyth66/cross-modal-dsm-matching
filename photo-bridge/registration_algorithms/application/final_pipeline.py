@@ -7,7 +7,7 @@ gone: they never influenced the mapped pixel position.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -63,12 +63,16 @@ def planimetric_provenance(result) -> dict:
         "kernel_length_m": float(result.field.kernel_length_m),
         "ridge": float(result.field.ridge),
         "rbf_weighting": "covariance_gls",
+        "structure": (dict(result.structure) if result.structure else None),
     }
 
 
 def run_final_pipeline(inputs: FinalPipelineInputs) -> FinalPipelineResult:
     stages: list[dict] = []
-    planimetric = estimate_planimetric(inputs.planimetric)
+    planimetric_inputs = replace(inputs.planimetric,
+                                 visible_ortho=inputs.visible_ortho,
+                                 thermal_ortho=inputs.thermal_ortho)
+    planimetric = estimate_planimetric(planimetric_inputs)
     provenance = planimetric_provenance(planimetric)
     field = planimetric.field
     del planimetric

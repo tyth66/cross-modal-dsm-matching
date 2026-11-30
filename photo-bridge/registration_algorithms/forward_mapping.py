@@ -11,8 +11,16 @@ import cv2
 import numpy as np
 
 from .boundary_field import evaluate_boundary_field
-from .residual_model import PlanimetricField, field_support_mask
+from .residual_model import (
+    PlanimetricField, SUPPORT_CLASS_NAMES, SUPPORT_EDGE_TILES, support_class,
+)
 
+SUPPORT_CLASS_BY_NAME = {name: code
+                         for code, name in enumerate(SUPPORT_CLASS_NAMES)}
+# Share of local observation weight that must come from tiles without a
+# competing candidate mode or a search-boundary peak before the delivery
+# marker calls the support uncontested.
+UNAMBIGUOUS_FRACTION_MIN = 0.5
 
 def _evaluate_with_support(field, east, north, workers: int = 1):
     if hasattr(field, "evaluate_with_support"):
@@ -22,6 +30,35 @@ def _evaluate_with_support(field, east, north, workers: int = 1):
                if hasattr(field, "support_confidence")
                else np.ones(len(east), float))
     return delta_e, delta_n, weight, nearest, support
+
+
+def _field_diagnostics(field, east, north, workers: int = 1):
+    """One displacement pass plus the support evidence for every point."""
+    if hasattr(field, "diagnostics"):
+        return field.diagnostics(east, north, workers=workers)
+    delta_e, delta_n, weight, nearest = field.evaluate(east, north)
+    support = (field.support_confidence(east, north)
+               if hasattr(field, "support_confidence")
+               else np.ones(len(east), float))
+    size = len(east)
+    margin = np.zeros(size, float)
+    return {
+        "delta_e": delta_e, "delta_n": delta_n, "weight": weight,
+        "nearest": nearest, "support_confidence": support,
+        "hull_margin_m": margin,
+        "effective_count": np.ones(size, float),
+        "unambiguous_fraction": np.ones(size, float),
+        "position_sigma_m": np.zeros(size, float),
+        "support_class": support_class(margin, nearest,
+                                        float(getattr(field, "tile_m", 1.0)),
+                                        field.max_distance_m),
+    }
+
+
+def _hull_margin(field, east, north):
+    if hasattr(field, "support_geometry"):
+        return field.support_geometry(east, north)[0]
+    return np.zeros(len(east), float)
 
 
 def _pixels(inverse, east, north):
@@ -86,8 +123,12 @@ def panel_points(visible_world: dict, field: PlanimetricField,
         return []
     east = np.asarray([entry["east"] for entry in entries], float)
     north = np.asarray([entry["north"] for entry in entries], float)
-    delta_e, delta_n, weight, nearest, support_confidence = (
-        _evaluate_with_support(field, east, north, field_chunk_workers))
+    diagnostics = _field_diagnostics(field, east, north, field_chunk_workers)
+    delta_e = diagnostics["delta_e"]
+    delta_n = diagnostics["delta_n"]
+    weight = diagnostics["weight"]
+    nearest = diagnostics["nearest"]
+    support_confidence = diagnostics["support_confidence"]
     edge_distance = np.full(len(east), np.inf, float)
     edge_tail_applied = np.zeros(len(east), bool)
     if boundary is not None:
@@ -95,7 +136,8 @@ def panel_points(visible_world: dict, field: PlanimetricField,
             evaluate_boundary_field(field, east, north, boundary,
                                     base_e=delta_e, base_n=delta_n))
     _require_finite_shift(delta_e, delta_n)
-    field_valid = _field_valid_mask(delta_e, delta_n, weight, nearest, field,
+    field_valid = _field_valid_mask(weight, nearest,
+                                    diagnostics["hull_margin_m"], field,
                                     field_max_distance)
     naive_u, naive_v = _pixels(thermal_inverse, east, north)
     visible_u, visible_v = _pixels(visible_inverse, east, north)
@@ -141,6 +183,15 @@ def panel_points(visible_world: dict, field: PlanimetricField,
                 "residual_applied": 1,
                 "field_weight": float(weight[i]), "nearest_tile_m": float(nearest[i]),
                 "support_confidence": float(support_confidence[i]),
+                "support_class": SUPPORT_CLASS_NAMES[
+                    int(diagnostics["support_class"][i])],
+                "hull_margin_m": float(diagnostics["hull_margin_m"][i]),
+                "position_sigma_m": float(diagnostics["position_sigma_m"][i]),
+                "unambiguous_fraction": float(
+                    diagnostics["unambiguous_fraction"][i]),
+                "candidate_unambiguous": int(
+                    diagnostics["unambiguous_fraction"][i]
+                    >= UNAMBIGUOUS_FRACTION_MIN),
                 "edge_distance_m": float(edge_distance[i]),
                 "edge_tail_applied": int(bool(edge_tail_applied[i])),
             }
@@ -161,11 +212,23 @@ def panel_points(visible_world: dict, field: PlanimetricField,
                 row["source_valid"] and row["field_supported"]
                 and row["target_valid"])
         component_conservative_valid = _component_conservative(panel_rows)
+        component_support_code = max(
+            SUPPORT_CLASS_BY_NAME[row["support_class"]] for row in panel_rows)
+        component_sigma = max(row["position_sigma_m"] for row in panel_rows)
+        component_candidate_unambiguous = bool(
+            center_row["candidate_unambiguous"]
+            and sum(row["candidate_unambiguous"] for row in panel_rows
+                    if row["point"] != "center") >= 3)
         for row in panel_rows:
             row["valid"] = int(component_mapped)
             row["component_source_valid"] = int(component_mapped)
             row["component_field_supported"] = int(component_field_supported)
             row["component_target_valid"] = int(component_target_valid)
+            row["component_support_class"] = SUPPORT_CLASS_NAMES[
+                component_support_code]
+            row["component_position_sigma_m"] = float(component_sigma)
+            row["component_candidate_unambiguous"] = int(
+                component_candidate_unambiguous)
             row["low_confidence"] = int(not (component_field_supported
                                              and component_target_valid))
             row["component_conservative_valid"] = int(component_conservative_valid)
@@ -223,8 +286,9 @@ def _grid_summary(visible_world: dict, field: PlanimetricField,
         north_t = north + delta_n
         naive_valid = sample(east, north) > 0
         corrected_valid = sample(east_t, north_t) > 0
-        field_valid = _field_valid_mask(delta_e, delta_n, weight, nearest, field,
-                                        field_max_distance)
+        field_valid = _field_valid_mask(
+            weight, nearest, _hull_margin(field, east, north), field,
+            field_max_distance)
         if not np.all(np.isfinite(delta_e) & np.isfinite(delta_n)):
             raise ValueError("non-finite planimetric prediction")
         index = mask[start:stop].ravel()
@@ -295,8 +359,9 @@ def grid_mapping(visible_world: dict, field: PlanimetricField,
         naive_u, naive_v = thermal_inverse @ (east, north)
 
     naive_valid = sample(east, north) > 0
-    field_valid = _field_valid_mask(delta_e, delta_n, weight, nearest, field,
-                                    field_max_distance)
+    field_valid = _field_valid_mask(
+        weight, nearest, _hull_margin(field, east, north), field,
+        field_max_distance)
     use_corrected = np.isfinite(delta_e) & np.isfinite(delta_n)
     if not np.all(use_corrected):
         raise ValueError("non-finite planimetric prediction")
@@ -334,12 +399,19 @@ def grid_mapping(visible_world: dict, field: PlanimetricField,
     }
 
 
-def _field_valid_mask(delta_e, delta_n, weight, nearest, field,
+def _field_valid_mask(weight, nearest, hull_margin, field,
                       max_distance: float | None):
+    """A point is supported only inside the observation hull and in range.
+
+    The previous rule kept any point whose nearest tile was within 2T, which
+    accepted one-sided support: holdout boundary points outside the observed
+    hull passed on distance alone and two of them were out of tolerance.
+    """
     fallback = field.max_distance_m if max_distance is None else max_distance
-    guard = 2.0 * float(getattr(field, "tile_m", fallback / 2.0))
-    return field_support_mask(delta_e, delta_n, weight, nearest,
-                              max(guard, 1e-6))
+    tile = float(getattr(field, "tile_m", fallback / 2.0))
+    return ((np.asarray(weight, float) > 0.0)
+            & (np.asarray(nearest, float) <= float(fallback))
+            & (np.asarray(hull_margin, float) <= SUPPORT_EDGE_TILES * tile))
 
 
 def _require_finite_shift(delta_e, delta_n):

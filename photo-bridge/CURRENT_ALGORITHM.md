@@ -1,14 +1,14 @@
 # 当前正式算法（run 296）
 
-更新时间：2026-11-26
+更新时间：2026-11-30
 
-测试：122 passed
+测试：131 passed
 
-2026-11-26 变更（tile）：tile 面积目标 1% → 2%，保留。296 重合区 365.3×238.9 m 按 2% 需 41.8 m，触 40 m 请求上限，实际有效 1.83%；141 为 34.8 m。2% 结果：296 为 170 记录 / 136 accepted / 34 ambiguous，conservative 41,399 点 / 8,273 组件（较 1% −18 组件，target nodata 58 → 76），核长 100 m；141 为 189 / 169 / 20，conservative 26,349 点 / 5,266 组件，核长 87 m。1% 的正式工件保留为历史。（以上为歧义门仍在时的结果。）
+2026-11-30 变更：入场漂移域改由候选无争议观测估计；原生正射结构重排接入生产（`structure_rerank`）；支撑改为凸包 + 距离，输出四级分级和坐标不确定度；边界修正增加局部质量门；重排解需通过入场域复核并使用候选自身协方差。
 
-2026-11-26 变更（筛选）：移除歧义 / alias 筛选分支，只保留二维位移域作为唯一观测筛选；`ambiguous`、`alias_conflict`、`candidate_mode_*`、`period_m` 仍逐 tile 记录，但只作诊断。无门控 2% 结果：296 为 170 记录 / 170 accepted / 34 ambiguous / 28 域拒绝，conservative 41,400 点 / 8,274 组件，target nodata 75；141 为 189 / 189 / 20 / 27，conservative 26,350 点 / 5,266 组件，target nodata 516。与门控 2% 相比：296 多 34 条观测、组件 +1、最大面板位移变化 0.153 m；141 多 20 条、点 +1、最大变化 0.087 m。
+2026-11-26 变更：tile 面积目标 1% → 2%；移除歧义 / alias 筛选分支，只保留二维位移域作为唯一观测筛选；`ambiguous`、`alias_conflict`、`candidate_mode_*`、`period_m` 仍逐 tile 记录，但只作诊断。
 
-2026-11-25 变更（边界）：① 按切向线性混合相邻两个 bin 的修正量（不再取最近 bin），消除 bin 接缝跳变，296 上接缝最大跳变 1.28 m → 0.011 m；② 四角按到边的距离平方反比混合相邻两条边（不再按最近边硬切换），跨角相邻组件位移差 >5 cm 的对数 43 → 0、最大相邻差 14.7 → 10.0 cm，交付计数不变（41417 点 / 8291 组件）。内部区域（距边 ≥2T）两次修正均为 0。
+2026-11-25 变更（边界）：按切向线性混合相邻两个 bin 的修正量（不再取最近 bin）；四角按到边的距离平方反比混合相邻两条边。内部区域（距边 ≥2T）修正为零。
 
 2026-11-24 变更：位移域改为二维 KDE + mean-shift 99.5% 椭圆，删除逐轴 mode 域；歧义筛选改为二维候选 mode 质量；移除恒真的反向一致性检查与仅诊断的 `edge_confidence`；RBF 使用 ECC 2×2 协方差的广义加权残差；移除高通。
 
@@ -52,8 +52,11 @@
 - 99.5% Mahalanobis 椭圆，χ²=10.5966；
 - 协方差特征值下限 0.25 m²；
 - 逐轴 mode / 1.5 m 轴对齐矩形已删除；
-- 这是唯一的观测筛选门：椭圆外的 tile 直接丢弃，`ambiguous`/`alias_conflict` 不再剔除；
-- 输出 center_dx_m、center_dy_m、covariance_m2、semiaxis_m、radius、confidence、estimator、rejected。
+- 这是唯一的观测筛选门：椭圆外的 tile 直接丢弃，`ambiguous`/`alias_conflict` 不再剔除。
+
+2026-11-30 起椭圆先由**候选无争议观测**估计（`candidate_unambiguous`：首峰无竞争候选模式且未触搜索边界），再用它筛全部观测；这类观测不足 8 条时回退到全部观测。旧流程用全部首峰定域再筛同一批首峰，争议峰会把椭圆撑宽，域和被检验的对象是同一批数据。
+
+- 输出 center_dx_m、center_dy_m、covariance_m2、semiaxis_m、radius、confidence、estimator、rejected、domain_observations、uncontested_observations。
 
 ### 歧义 / alias（仅诊断）
 
@@ -107,7 +110,7 @@ w_i = cc_i · valid_i^1.5 / n_i · s_i
 | 候选 mode 质量下限 | 0.73（仅诊断） |
 | 候选 mean-shift 带宽 | 2 px（仅诊断） |
 | 旧歧义 margin（诊断） | 0.02 |
-| 歧义 / alias 筛选 | 无（仅记录） |
+| 歧义 / alias 筛选 | 不硬筛；记录并传播为同源证据（见 §4） |
 
 ECC 的 2×2 协方差通过广义加权残差进入 RBF 拟合，是唯一 RBF 权重路径；不再提供标量权重回退。高通已从算法与 CLI 中移除。
 
@@ -124,7 +127,38 @@ S(p) = Σ w_i exp(-||p-p_i||^2/(2(T/2)^2)) / Σ w_i
 
 硬支撑：
 
-field_supported = [d_t <= 2T = 80.0 m（296）；69.6 m（141）]
+field_supported = [h(p) <= T/2 且 d_t <= 2T]
+
+h(p) 是到观测中心凸包的带符号距离（凸包外为正）。旧规则只有 d_t <= 2T，单侧
+支撑也能通过；现在凸包外的点必须在半个 tile 足迹内才算有支撑。
+
+支撑分级 support_class（逐点，交付 JSON 输出）：
+
+| 级别 | 条件 |
+|---|---|
+| interior | 凸包内 |
+| edge | 凸包外、但在 T/2 足迹内 |
+| extrapolated | 凸包外超过 T/2 足迹 |
+| unsupported | 最近观测超过 2T |
+
+坐标不确定度（逐点输出 position_sigma_m）：
+
+sigma(p) = hypot(r / sqrt(N_eff(p)), r * min(max(h(p),0)/(2T), 1))
+
+r 是该站拟合残差的中位模长，N_eff 是支撑核加权后的有效观测数。这是
+不确定度预算，不是标定过的置信区间：第一项随局部观测数下降，第二项随
+凸包外距离线性增长并在 2T 处饱和到 r。
+
+候选唯一性（逐点输出 unambiguous_fraction，逐组件输出 candidate_unambiguous）：
+
+u(p) = Σ w_i k_i [i 无竞争候选峰且未触搜索边界] / Σ w_i k_i
+
+入场仍不硬筛歧义观测：歧义观测的协方差已经放大，GLS 权重随之下降。u(p) 另外回答
+“这个位置的支撑是否主要来自仍有竞争峰的观测”，供交付端区别“候选唯一”和“存在竞争候选”。
+
+u(p) 不是同源确认。原生正射结构重排在候选池含正确峰时可靠，但缺正确峰时仍可能选错，分数与 margin 也无法区分两类。重排已接入生产：传入两幅正射时 `structure_rerank` 默认开启，边界修正另加局部质量门（见 §5）。限制是不能保证逐块组件身份。实现见 `ortho_structure.py`。
+
+2026-11-30 代码评审修订：重排解必须仍在入场漂移椭圆内，否则标记 `outside_domain` 并保留首峰；替换时改用候选自身的 ECC 协方差；重排器校验两幅正射 CRS 一致且为投影米制；共线观测的退化凸包按到拟合直线的垂距计算支撑。
 
 ## 5. 边界修正
 
@@ -150,6 +184,8 @@ r_i=d_i-d_c(p_w,i)
 | 局部权重 | cc |
 | 边界衰减 | Gaussian sigma=T，范围 2T |
 
+2026-11-30：存在结构重排 tile 时，重排 tile 不参与边缘趋势拟合；局部模型 P90 拟合误差超过 0.5 m 的 bin 不输出修正，退回核心场。没有重排 tile 时不启用该门，默认路径逐点不变。
+
 边界衰减归一化到范围端点为零：
 
 alpha(s) = (exp(-s^2/(2T^2)) - exp(-2)) / (1 - exp(-2))
@@ -162,38 +198,7 @@ conservative = source_valid AND field_supported AND target_valid
 
 生产覆盖来自热像 DSM 的原生网格。原始五点中至少一点有有效高程时，组件纳入映射结果。修正后覆盖和场支持用于诊断，输出仍采用热像正射像素坐标。
 
-## 6. 验收结果
-
-边界修正前后 signed normal residual：
-
-| 边界 | 修正前 mean | 修正后 mean |
-|---|---:|---:|
-| 左侧 | -0.0131 m | -0.0112 m |
-| 右侧 | -0.0175 m | -0.0047 m |
-| 底部 | +0.1533 m | +0.0549 m |
-| 顶部 | +0.0480 m | +0.0168 m |
-
-内部 >2T 区域：dd=0，边界修正没有泄漏到内部。
-
-上述验收为 2026-11-25 在 1% tile（T=29.6 m）下的测量；2% 下尚未重做边界留出验收。
-
-## 7. 正式结果
-
-| 指标 | 值 |
-|---|---:|
-| panels | 8295 |
-| panel_points | 41475 |
-| conservative 点位 | 41400 |
-| conservative 组件 | 8274 |
-| target nodata | 75 |
-| edge band | 80.0 m |
-| edge tail 点位 | 15430 |
-
-1% tile 时代（T=29.6 m）的对应值为 41,419 / 8,293 / 56 / 59.2 m；`edge tail` 统计固定按距边 <40 m 计，因此两种 tile 下相同。
-
-1% 时代 GLS 相对旧标量场的面板中心位移：mean 0.0174 m，P95 0.0496 m，max 0.0680 m；conservative 计数不变。
-
-## 8. 正式文件
+## 6. 正式文件
 
 当前（2% tile，无歧义/alias 门，2026-11-26 重跑）：
 
@@ -217,7 +222,7 @@ conservative = source_valid AND field_supported AND target_valid
 
 历史工件仍含 `edge_confidence`、`consistent`、`fb_error_m`、`reverse_cc` 等旧字段；当前 GLS 工件不再输出这些字段。
 
-## 8.1 研究原型：全原始候选联合
+## 6.1 研究原型：全原始候选联合
 
 `registration_algorithms/research/` 包另有一条**未进入生产**的全原始候选联合路径（`research/candidate_field.py`）：
 
@@ -231,10 +236,10 @@ conservative = source_valid AND field_supported AND target_valid
 
 完整推导、实验状态和限制见 [CANDIDATE_FIELD_EM.md](CANDIDATE_FIELD_EM.md)。`registration_algorithms/research/` 不被生产入口导入，生产只通过 `register(..., apply_domain=False)` 和可选 `covariance_fn` 暴露原始观测接口。当前精确 M 步和 DSM 协方差在 296 上的 panel 差异仍大于 Moment 诊断，未完成生产标定。
 
-## 9. 已知限制
+## 7. 已知限制
 
 1. 边界残差仍是核心场样本内残差，尚未做 grouped cross-fit；
-2. 顶部/底部修正后仍有残余：top +1.7 cm，bottom +5.5 cm；
+2. 顶部/底部修正后仍有残余；
 3. 边界局部模型仍是 6 系数、最少 4 观测、ridge 0.01，可辨识性偏弱；
 4. 全原始候选联合仍是研究原型：精确 M 步、DSM 协方差和 \(\sigma_f\) MAP-MLE 均未完成生产标定；
 5. 边界/外推区域的小后验方差可能主要来自先验，必须与 support 诊断一起解释；

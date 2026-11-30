@@ -4,7 +4,10 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from registration_algorithms.residual_model import fit_regularized_field
+from registration_algorithms.residual_model import (
+    SUPPORT_EDGE, SUPPORT_EXTRAPOLATED, SUPPORT_INTERIOR, SUPPORT_UNSUPPORTED,
+    fit_regularized_field, support_class,
+)
 
 
 def _synthetic_rows():
@@ -56,3 +59,50 @@ def test_analytic_jacobian_matches_finite_difference():
         f_minus = minus[0] + np.array([de_m[0], dn_m[0]])
         numeric[:, axis] = (f_plus - f_minus) / (2.0 * step)
     assert analytic == pytest.approx(numeric, abs=1e-6)
+
+
+def test_support_class_separates_hull_margin_and_distance():
+    margin = np.array([-5.0, 0.5, 12.0, -1.0])
+    nearest = np.array([1.0, 1.0, 1.0, 50.0])
+    classes = support_class(margin, nearest, tile_m=20.0, max_distance_m=30.0)
+    assert classes.tolist() == [SUPPORT_INTERIOR, SUPPORT_EDGE,
+                                SUPPORT_EXTRAPOLATED, SUPPORT_UNSUPPORTED]
+
+
+def _noisy_rows(seed=0):
+    rows, _, _ = _synthetic_rows()
+    rng = np.random.default_rng(seed)
+    for row in rows:
+        row["dx_m"] += rng.normal(0.0, 0.15)
+        row["dy_m"] += rng.normal(0.0, 0.15)
+    return rows
+
+
+def test_hull_margin_and_uncertainty_grow_outside_observations():
+    field = fit_regularized_field(_noisy_rows(), tile_m=10.0,
+                                  max_distance_m=60.0, kernel_length_m=20.0)
+    east = np.array([20.0, 60.0])
+    north = np.array([20.0, 20.0])
+    margin, nearest = field.support_geometry(east, north)
+    assert margin[0] < 0.0 < margin[1]
+    assert nearest[0] < nearest[1]
+    report = field.diagnostics(east, north)
+    assert report["support_class"].tolist() == [SUPPORT_INTERIOR,
+                                                SUPPORT_EXTRAPOLATED]
+    assert report["position_sigma_m"][1] > report["position_sigma_m"][0]
+    assert report["effective_count"][0] > report["effective_count"][1]
+
+
+def test_collinear_centres_use_perpendicular_line_margin():
+    rows = [{"east": float(east), "north": 100.0, "dx_m": 0.0, "dy_m": 0.0,
+             "cc": 1.0, "sigma_e": 0.05, "sigma_n": 0.05, "sigma_en": 0.0}
+            for east in (0.0, 20.0, 40.0, 60.0, 80.0)]
+    field = fit_regularized_field(rows, tile_m=10.0, max_distance_m=50.0)
+    assert field.hull is None
+    margin, nearest = field.support_geometry(np.array([40.0, 40.0]),
+                                             np.array([100.0, 120.0]))
+    assert margin[0] == pytest.approx(0.0, abs=1e-6)
+    assert margin[1] == pytest.approx(20.0, abs=1e-6)
+    report = field.diagnostics(np.array([40.0, 40.0]), np.array([100.0, 120.0]))
+    assert report["support_class"].tolist() == [SUPPORT_INTERIOR,
+                                                SUPPORT_EXTRAPOLATED]

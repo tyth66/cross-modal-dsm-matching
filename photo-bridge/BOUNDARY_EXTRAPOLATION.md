@@ -147,6 +147,11 @@ field\_valid(p)=[\min_i\|p-p_i\|\le 30\text{ m}]
 - 支撑协方差/各向异性；
 - 面板是否在观测凸包之外。
 
+2026-11-30 已改为凸包 + 距离的联合规则：`field_valid` 要求查询点在观测中心
+凸包内（或半个 tile 足迹以内）且最近观测在 `2T` 内，并逐点输出
+`support_class`、`hull_margin_m`、`position_sigma_m` 和 `unambiguous_fraction`。
+见 `CURRENT_ALGORITHM.md` §4。
+
 本次 `nearest_tile_m` 中位数约 9.8 m，边缘面板最近 tile 约 12–13 m，因此全部通过 30 m 门限，尽管 `field_weight` 只有 0.28 左右。
 
 ### 3.4 更小的 tile 不是充分修复

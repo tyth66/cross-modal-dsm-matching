@@ -249,6 +249,28 @@ def test_explicit_field_distance_overrides_model_distance(transforms):
     assert all(row["field_valid"] == 1 and row["valid"] == 1 for row in rows)
 
 
+def test_panel_outside_observation_hull_is_not_field_supported(transforms):
+    visible, thermal = transforms
+    rows = []
+    for east in (86.0, 89.0, 92.0):
+        for north in (86.0, 89.0, 92.0):
+            index = len(rows)
+            rows.append({"east": east, "north": north, "cc": 1.0,
+                         "dx_m": 0.1 if index % 2 else -0.1,
+                         "dy_m": 0.0,
+                         "sigma_e": 0.05, "sigma_n": 0.05, "sigma_en": 0.0})
+    field = fit_regularized_field(rows, tile_m=10.0, max_distance_m=30.0)
+    panel_rows = panel_points(_world(), field, visible, thermal, 1000, 1000,
+                              np.ones((1000, 1000), np.uint8),
+                              field_max_distance=30.0)
+    # Every panel is inside the 2T distance rule but outside the observed hull.
+    assert all(row["nearest_tile_m"] <= 30.0 for row in panel_rows)
+    assert all(row["field_valid"] == 0 for row in panel_rows)
+    assert all(row["component_support_class"] == "extrapolated"
+               for row in panel_rows)
+    assert all(row["position_sigma_m"] > 0.0 for row in panel_rows)
+
+
 def test_empty_field_and_nonfinite_projected_coordinates_are_diagnostic(transforms):
     visible, thermal = transforms
     world = _one_panel()
