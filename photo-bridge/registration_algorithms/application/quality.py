@@ -341,12 +341,24 @@ def _jacobian_summary(det, panel_ids=None, threshold=0.05):
     }
 
 
+def _footprint_separation(centers, query_mask, reference_mask):
+    """Chebyshev separation between two centre sets (square tile footprints)."""
+    query = np.flatnonzero(query_mask)
+    reference = np.flatnonzero(reference_mask)
+    if not len(query) or not len(reference):
+        return np.zeros((len(query), len(reference)), float)
+    return np.abs(centers[query][:, None, :]
+                  - centers[reference][None, :, :]).max(axis=2)
+
+
 def block_holdout_quality(planimetric, blocks: int = 2) -> dict:
     """Spatial-block holdout of the fitted RBF field (extended QA only).
 
     Each fold refits the production field on the other blocks and predicts
-    the held block's tile displacements.  This evaluates spatial
-    predictability of the tile observations, not external geometric truth.
+    the held block's tile displacements.  Adjacent tiles share half their
+    footprint at 50% overlap, so a plain block split still trains on windows
+    that overlap the validation window; the isolated variant also removes
+    every training tile whose square footprint touches a held tile.
     """
     rows = list(planimetric.accepted)
     if len(rows) < 8:
@@ -361,8 +373,11 @@ def block_holdout_quality(planimetric, blocks: int = 2) -> dict:
                    max_distance_m=float(field.max_distance_m),
                    kernel_length_m=float(field.kernel_length_m),
                    ridge=float(field.ridge))
+    footprint_m = float(options["tile_m"])
     errors = []
+    isolated_errors = []
     folds = []
+    held_total = leaked_total = 0
     for fold in range(blocks * blocks):
         held = fold_id == fold
         train = ~held
@@ -374,19 +389,58 @@ def block_holdout_quality(planimetric, blocks: int = 2) -> dict:
         error = np.linalg.norm(
             np.column_stack([predicted[0], predicted[1]]) - shift[held], axis=1)
         errors.extend(error.tolist())
+
+        separation = _footprint_separation(centers, held, train)
+        leaked = int(np.count_nonzero(separation.min(axis=1) < footprint_m))
+        held_total += int(held.sum())
+        leaked_total += leaked
+        isolated = np.zeros(len(rows), bool)
+        isolated[np.flatnonzero(train)[separation.min(axis=0) >= footprint_m]] = True
+        isolated_fit = None
+        if int(isolated.sum()) >= 6:
+            refit = fit_regularized_field([rows[i] for i in np.flatnonzero(isolated)],
+                                          **options)
+            refit_predicted = refit.evaluate(centers[held, 0], centers[held, 1])
+            refit_error = np.linalg.norm(
+                np.column_stack([refit_predicted[0], refit_predicted[1]])
+                - shift[held], axis=1)
+            isolated_errors.extend(refit_error.tolist())
+            isolated_fit = {"training": int(isolated.sum()),
+                            "dropped": int(train.sum() - isolated.sum()),
+                            "rmse_m": float(np.sqrt(np.mean(refit_error ** 2)))}
         folds.append({"fold": int(fold), "training": int(train.sum()),
                       "held": int(held.sum()),
-                      "rmse_m": float(np.sqrt(np.mean(error ** 2)))})
+                      "rmse_m": float(np.sqrt(np.mean(error ** 2))),
+                      "leaked_held": leaked,
+                      "isolated": isolated_fit})
     if not errors:
         return {"available": False, "reason": "no evaluable fold"}
     values = np.asarray(errors, float)
-    return {"available": True, "blocks": int(blocks),
-            "samples": int(values.size),
-            "rmse_m": float(np.sqrt(np.mean(values ** 2))),
-            "p50_m": float(np.median(values)),
-            "p95_m": float(np.percentile(values, 95)),
-            "folds": folds,
-            "scope": "tile displacements in held spatial blocks; not external truth"}
+    report = {"available": True, "blocks": int(blocks),
+              "samples": int(values.size),
+              "rmse_m": float(np.sqrt(np.mean(values ** 2))),
+              "p50_m": float(np.median(values)),
+              "p95_m": float(np.percentile(values, 95)),
+              "folds": folds,
+              "scope": "tile displacements in held spatial blocks; not external truth"}
+    report["footprint_m"] = footprint_m
+    report["leakage"] = {
+        "held_tiles": int(held_total),
+        "with_overlapping_training": int(leaked_total),
+        "fraction": (float(leaked_total) / held_total) if held_total else 0.0}
+    report["isolated_available"] = bool(isolated_errors)
+    if isolated_errors:
+        isolated_values = np.asarray(isolated_errors, float)
+        report.update({
+            "isolated_samples": int(isolated_values.size),
+            "isolated_rmse_m": float(np.sqrt(np.mean(isolated_values ** 2))),
+            "isolated_p50_m": float(np.median(isolated_values)),
+            "isolated_p95_m": float(np.percentile(isolated_values, 95)),
+        })
+    report["isolated_scope"] = (
+        "same folds with every training tile whose square footprint overlaps "
+        "a held tile removed; not external truth")
+    return report
 
 def field_quality(field, panel_rows, *, extended: bool = False, bounds=None) -> dict:
     """Jacobian, local scale and support of the final mapping field."""

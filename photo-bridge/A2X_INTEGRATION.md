@@ -9,7 +9,7 @@
 | A2-X r=3 方向风险 | 已集成 | `dsm_registration.observation_covariance("selected")`、`planimetric.estimate_planimetric` |
 | GLS 求解器解耦 | 已集成 | `gls.py`：`build_gls_system` / `solve_gls_system` / `solve_regularized_rbf` |
 | 数值稳定性诊断 | 已集成 | `gls.diagnostics`（basic + extended）、`summary.quality_diagnostics.solver` |
-| 空间质量诊断 | 已集成 | `application/quality.py`：匹配、观测、场、边界、映射、阵列拓扑、块留出 |
+| 空间质量诊断 | 已集成 | `application/quality.py`：匹配、观测、场、边界、映射、阵列拓扑、块留出（含隔离式变体） |
 | 候选歧义诊断 | 已集成 | `quality.matching_quality`，逐 tile 复用现有 top-5/风险候选 |
 | 统一质量报告 | 已集成 | `dsm_registration_quality/v2`，`basic`/`extended`，独立 `--quality-json` |
 

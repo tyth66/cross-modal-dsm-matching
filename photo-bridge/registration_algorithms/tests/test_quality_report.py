@@ -137,3 +137,26 @@ def test_block_holdout_refits_and_reports_folds():
     assert report["samples"] == len(rows)
     assert len(report["folds"]) == 4
     assert report["rmse_m"] >= 0.0
+
+
+def test_isolated_holdout_drops_overlapping_training_tiles():
+    rows = []
+    for row in range(8):
+        for col in range(8):
+            rows.append({"east": 10.0 * col, "north": 10.0 * row,
+                         "dx_m": 0.05, "dy_m": -0.02, "cc": 0.9,
+                         "quality_weight": 1.0, "sigma_e": 0.05,
+                         "sigma_n": 0.05, "sigma_en": 0.0})
+    field = fit_regularized_field(rows, tile_m=10.0, max_distance_m=30.0,
+                                  kernel_length_m=25.0)
+    result = SimpleNamespace(accepted=rows, field=field,
+                             tiling=SimpleNamespace(tile_m=15.0))
+    report = block_holdout_quality(result)
+    assert report["footprint_m"] == 15.0
+    assert report["leakage"]["with_overlapping_training"] > 0
+    assert report["isolated_available"] is True
+    for fold in report["folds"]:
+        assert fold["leaked_held"] > 0
+        assert fold["isolated"]["training"] < fold["training"]
+        assert fold["isolated"]["dropped"] == (fold["training"]
+                                               - fold["isolated"]["training"])

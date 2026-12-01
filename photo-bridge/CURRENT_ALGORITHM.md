@@ -235,7 +235,7 @@ conservative = source_valid AND field_supported AND target_valid
 `run_final_pipeline` 在 `summary.quality_diagnostics` 输出 `dsm_registration_quality/v2`，分 `matching`、`observation`、`solver`、`field`、`boundary`、`mapping`、`performance` 七段；`numerical`/`observations` 保留为兼容别名。
 
 - `basic`（默认）：候选主/次峰与竞争/周期/搜索边界/结构状态、NN P50/P90、凸包与最大空洞、方向风险特征值、组件中心 Jacobian、边界修正量、覆盖与阵列拓扑；
-- `extended`：额外输出法方程条件数/特征值、白化设计奇异值、`d_eff=Σσ²/(σ²+ridge)`（固定权重与相似项条件下的 RBF 有效自由度，分母 2N）、条件噪声增益、加密 Jacobian 网格和 2×2 空间块留出；
+- `extended`：额外输出法方程条件数/特征值、白化设计奇异值、`d_eff=Σσ²/(σ²+ridge)`（固定权重与相似项条件下的 RBF 有效自由度，分母 2N）、条件噪声增益、加密 Jacobian 网格和 2×2 空间块留出。留出同时给两套：`rmse_m`（按瓦片中心四分块）与 `isolated_rmse_m`（再剔除与验证瓦片 footprint 重叠的训练瓦片），并输出重叠泄漏比例 `leakage.fraction`；50% 重叠下后者才是可比的泛化误差（run296：0.500 → 0.794 m）。
 - `--quality-json` 可写独立 JSON；诊断只记录，不改变准入、覆盖或坐标；诊断异常写入 `quality_diagnostics.error`，不阻断映射。
 
 GLS 矩阵构造、方向精度、线性求解和数值诊断统一在 `registration_algorithms/gls.py`；生产场拟合与审计共用同一算子。
