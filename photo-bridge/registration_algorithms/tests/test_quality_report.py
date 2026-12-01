@@ -160,3 +160,30 @@ def test_isolated_holdout_drops_overlapping_training_tiles():
         assert fold["isolated"]["training"] < fold["training"]
         assert fold["isolated"]["dropped"] == (fold["training"]
                                                - fold["isolated"]["training"])
+
+
+def test_holdout_reports_sparse_phases_and_three_model_ablation():
+    rows = []
+    for row in range(6):
+        for col in range(6):
+            rows.append({"east": 10.0 * col, "north": 10.0 * row,
+                         "dx_m": 0.05 + 0.01 * row, "dy_m": -0.02, "cc": 0.9,
+                         "quality_weight": 1.0, "sigma_e": 0.05,
+                         "sigma_n": 0.05, "sigma_en": 0.0})
+    field = fit_regularized_field(rows, tile_m=10.0, max_distance_m=30.0,
+                                  kernel_length_m=25.0)
+    result = SimpleNamespace(accepted=rows, field=field,
+                             tiling=SimpleNamespace(tile_m=10.0, step_m=10.0))
+    report = block_holdout_quality(result)
+    assert report["sparse"]["available"] is True
+    assert report["sparse_rmse_m"] > 0.0
+    phases = {tuple(fold["phase"]) for fold in report["sparse"]["folds"]}
+    assert phases, "sparse parity split must produce at least one phase"
+    assert set(report["ablation"]["quadrant"]) == {"M0", "M1", "M2"}
+    assert set(report["sparse_ablation"]) == {"M0", "M1", "M2"}
+    for fold in report["folds"] + report["sparse"]["folds"]:
+        assert 0.0 <= fold["support_rate"] <= 1.0
+        assert 0.0 <= fold["coverage"] <= 1.0
+        assert fold["M0_rmse_m"] >= 0.0
+        # Without thermal bounds M2 falls back to M1.
+        assert fold["M2_rmse_m"] == pytest.approx(fold["rmse_m"])

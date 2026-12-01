@@ -73,7 +73,8 @@ records the candidate evidence, support/coverage states, component-center
 Jacobian and boundary correction. `extended` additionally records the normal
 spectrum, whitened-design singular values, `d_eff = sum(sigma^2/(sigma^2+ridge))`
 (conditional on fixed weights and fitted similarity), conditional noise gain,
-a sampled Jacobian grid and a 2x2 spatial-block holdout. `--quality-json`
+a sampled Jacobian grid and three spatial holdouts (quadrant, footprint-isolated
+and lattice-parity sparse) with an M0/M1/M2 ablation. `--quality-json`
 writes the report to a separate file; the mapping payload keeps its existing
 fields. Diagnostics never change admission, coverage or coordinates, and a
 diagnostic failure is recorded under `quality_diagnostics.error` rather than

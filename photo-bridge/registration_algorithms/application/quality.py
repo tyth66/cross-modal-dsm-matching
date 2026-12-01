@@ -15,6 +15,7 @@ from rasterio.enums import ColorInterp
 from scipy.spatial import cKDTree, ConvexHull, QhullError
 
 from ..boundary_field import _fit_local, _side_distances, evaluate_boundary_field
+from ..forward_mapping import _field_valid_mask
 from ..io_utils import stats
 from ..residual_model import (RegularizedPlanimetricField, fit_regularized_field,
                                SUPPORT_CLASS_NAMES)
@@ -351,14 +352,91 @@ def _footprint_separation(centers, query_mask, reference_mask):
                   - centers[reference][None, :, :]).max(axis=2)
 
 
-def block_holdout_quality(planimetric, blocks: int = 2) -> dict:
-    """Spatial-block holdout of the fitted RBF field (extended QA only).
+def _error_summary(values) -> dict:
+    values = np.asarray(values, float)
+    return {"samples": int(values.size),
+            "rmse_m": float(np.sqrt(np.mean(values ** 2))),
+            "p50_m": float(np.median(values)),
+            "p95_m": float(np.percentile(values, 95)),
+            "max_m": float(np.max(values))}
 
-    Each fold refits the production field on the other blocks and predicts
-    the held block's tile displacements.  Adjacent tiles share half their
-    footprint at 50% overlap, so a plain block split still trains on windows
-    that overlap the validation window; the isolated variant also removes
-    every training tile whose square footprint touches a held tile.
+
+def _fold_errors(field, points, shift, bounds):
+    """M0 similarity, M1 + RBF and M2 + boundary errors on one held set."""
+    centered = points - np.asarray(field.center, float)
+    similarity = (centered @ np.asarray(field.displacement_gradient).T
+                  + np.asarray(field.translation))
+    dx, dy = field.evaluate(points[:, 0], points[:, 1])[:2]
+    rbf = np.column_stack([dx, dy])
+    errors = {"M0": np.linalg.norm(similarity - shift, axis=1),
+              "M1": np.linalg.norm(rbf - shift, axis=1)}
+    if bounds is None:
+        errors["M2"] = errors["M1"].copy()
+    else:
+        de, dn, _, _ = evaluate_boundary_field(
+            field, points[:, 0], points[:, 1], bounds,
+            base_e=rbf[:, 0], base_n=rbf[:, 1])
+        errors["M2"] = np.linalg.norm(np.column_stack([de, dn]) - shift, axis=1)
+    return errors
+
+
+def _fold_support(field, points, max_distance):
+    weight = field.evaluate(points[:, 0], points[:, 1])[2]
+    margin, nearest = field.support_geometry(points[:, 0], points[:, 1])
+    valid = _field_valid_mask(weight, nearest, margin, field, max_distance)
+    coverage = np.isfinite(weight) & np.isfinite(margin) & np.isfinite(nearest)
+    return float(np.mean(valid)), float(np.mean(coverage))
+
+
+def _sparse_folds(rows, centers):
+    """Deterministic grid-parity folds.
+
+    Grid tiles carry their integer lattice indices as row/column, so the parity
+    split needs no spacing estimate; contour tiles are annotated with
+    sample_east and always stay in training.  Rows without lattice indices
+    (synthetic tests) fall back to the parity of the sorted coordinate ranks.
+    """
+    on_grid = np.asarray(["sample_east" not in row for row in rows], bool)
+    grid_row = np.asarray([int(row.get("row", -1)) for row in rows], int)
+    grid_col = np.asarray([int(row.get("column", -1)) for row in rows], int)
+    usable = on_grid & (grid_row >= 0) & (grid_col >= 0)
+    folds = []
+    if int(usable.sum()) >= 16:
+        for phase_n in (0, 1):
+            for phase_e in (0, 1):
+                held = usable & (grid_row % 2 == phase_n) & (grid_col % 2 == phase_e)
+                if int(held.sum()) >= 8 and int((~held).sum()) >= 6:
+                    folds.append({"phase": [phase_e, phase_n], "held": held})
+        return folds
+    rank_e = np.argsort(np.argsort(centers[:, 0]))
+    rank_n = np.argsort(np.argsort(centers[:, 1]))
+    for phase_n in (0, 1):
+        for phase_e in (0, 1):
+            held = (rank_e % 2 == phase_e) & (rank_n % 2 == phase_n)
+            if int(held.sum()) >= 8 and int((~held).sum()) >= 6:
+                folds.append({"phase": [phase_e, phase_n], "held": held})
+    return folds
+
+
+def block_holdout_quality(planimetric, blocks: int = 2, bounds=None) -> dict:
+    """Spatial holdout of the fitted RBF field (extended QA only).
+
+    Two deterministic designs are reported.
+
+    Quadrant split: one quarter of the tile centres is held out, and the
+    isolated variant also removes every training tile whose square footprint
+    touches a held tile.  Isolation uses the tile footprint T while the support
+    gate accepts only nearest <= D with D at most 30 m; for T > D no held point
+    can pass the gate, so the isolated metric is an extrapolation stability
+    stress test, not a delivery-domain positioning error.
+
+    Sparse parity split: one lattice parity (even/odd in both axes, up to four
+    phases) is held out and every other tile stays in training, so nearest
+    training observations stay inside the support distance.  This is the
+    supported-domain prediction metric, reported as sparse_rmse_m.
+
+    Every fold refits similarity, RBF and the boundary model on its own training
+    rows, and M0/M1/M2 are evaluated on the same held set.
     """
     rows = list(planimetric.accepted)
     if len(rows) < 8:
@@ -374,8 +452,11 @@ def block_holdout_quality(planimetric, blocks: int = 2) -> dict:
                    kernel_length_m=float(field.kernel_length_m),
                    ridge=float(field.ridge))
     footprint_m = float(options["tile_m"])
+    max_distance = float(options["max_distance_m"])
     errors = []
     isolated_errors = []
+    ablation = {model: [] for model in ("M0", "M1", "M2")}
+    isolated_ablation = {model: [] for model in ("M0", "M1", "M2")}
     folds = []
     held_total = leaked_total = 0
     for fold in range(blocks * blocks):
@@ -385,10 +466,12 @@ def block_holdout_quality(planimetric, blocks: int = 2) -> dict:
             continue
         fitted = fit_regularized_field([rows[i] for i in np.flatnonzero(train)],
                                        **options)
-        predicted = fitted.evaluate(centers[held, 0], centers[held, 1])
-        error = np.linalg.norm(
-            np.column_stack([predicted[0], predicted[1]]) - shift[held], axis=1)
+        fold_errors = _fold_errors(fitted, centers[held], shift[held], bounds)
+        error = fold_errors["M1"]
         errors.extend(error.tolist())
+        for model in ablation:
+            ablation[model].extend(fold_errors[model].tolist())
+        support_rate, coverage = _fold_support(fitted, centers[held], max_distance)
 
         separation = _footprint_separation(centers, held, train)
         leaked = int(np.count_nonzero(separation.min(axis=1) < footprint_m))
@@ -400,18 +483,28 @@ def block_holdout_quality(planimetric, blocks: int = 2) -> dict:
         if int(isolated.sum()) >= 6:
             refit = fit_regularized_field([rows[i] for i in np.flatnonzero(isolated)],
                                           **options)
-            refit_predicted = refit.evaluate(centers[held, 0], centers[held, 1])
-            refit_error = np.linalg.norm(
-                np.column_stack([refit_predicted[0], refit_predicted[1]])
-                - shift[held], axis=1)
+            refit_errors = _fold_errors(refit, centers[held], shift[held], bounds)
+            refit_error = refit_errors["M1"]
             isolated_errors.extend(refit_error.tolist())
+            for model in isolated_ablation:
+                isolated_ablation[model].extend(refit_errors[model].tolist())
+            isolated_support, isolated_coverage = _fold_support(
+                refit, centers[held], max_distance)
             isolated_fit = {"training": int(isolated.sum()),
                             "dropped": int(train.sum() - isolated.sum()),
-                            "rmse_m": float(np.sqrt(np.mean(refit_error ** 2)))}
+                            "rmse_m": float(np.sqrt(np.mean(refit_error ** 2))),
+                            "support_rate": isolated_support,
+                            "coverage": isolated_coverage,
+                            "M0_rmse_m": float(np.sqrt(np.mean(refit_errors["M0"] ** 2))),
+                            "M2_rmse_m": float(np.sqrt(np.mean(refit_errors["M2"] ** 2)))}
         folds.append({"fold": int(fold), "training": int(train.sum()),
                       "held": int(held.sum()),
                       "rmse_m": float(np.sqrt(np.mean(error ** 2))),
                       "leaked_held": leaked,
+                      "support_rate": support_rate,
+                      "coverage": coverage,
+                      "M0_rmse_m": float(np.sqrt(np.mean(fold_errors["M0"] ** 2))),
+                      "M2_rmse_m": float(np.sqrt(np.mean(fold_errors["M2"] ** 2))),
                       "isolated": isolated_fit})
     if not errors:
         return {"available": False, "reason": "no evaluable fold"}
@@ -430,16 +523,59 @@ def block_holdout_quality(planimetric, blocks: int = 2) -> dict:
         "fraction": (float(leaked_total) / held_total) if held_total else 0.0}
     report["isolated_available"] = bool(isolated_errors)
     if isolated_errors:
-        isolated_values = np.asarray(isolated_errors, float)
-        report.update({
-            "isolated_samples": int(isolated_values.size),
-            "isolated_rmse_m": float(np.sqrt(np.mean(isolated_values ** 2))),
-            "isolated_p50_m": float(np.median(isolated_values)),
-            "isolated_p95_m": float(np.percentile(isolated_values, 95)),
-        })
+        isolated_summary = _error_summary(isolated_errors)
+        report.update({"isolated_samples": isolated_summary["samples"],
+                       "isolated_rmse_m": isolated_summary["rmse_m"],
+                       "isolated_p50_m": isolated_summary["p50_m"],
+                       "isolated_p95_m": isolated_summary["p95_m"]})
+        report["isolated_ablation"] = {
+            model: _error_summary(values)
+            for model, values in isolated_ablation.items() if len(values)}
     report["isolated_scope"] = (
-        "same folds with every training tile whose square footprint overlaps "
-        "a held tile removed; not external truth")
+        "extrapolation stress test: every training tile whose square footprint "
+        "overlaps a held tile is removed, so the nearest observation is at "
+        "least T away and, for T > D, every held point fails the support gate; "
+        "not delivery-domain positioning accuracy and not external truth")
+
+    sparse_errors = []
+    sparse_ablation = {model: [] for model in ("M0", "M1", "M2")}
+    sparse_folds = []
+    for phase in _sparse_folds(rows, centers):
+        held = phase["held"]
+        train = ~held
+        fitted = fit_regularized_field([rows[i] for i in np.flatnonzero(train)],
+                                       **options)
+        fold_errors = _fold_errors(fitted, centers[held], shift[held], bounds)
+        sparse_errors.extend(fold_errors["M1"].tolist())
+        for model in sparse_ablation:
+            sparse_ablation[model].extend(fold_errors[model].tolist())
+        support_rate, coverage = _fold_support(fitted, centers[held], max_distance)
+        sparse_folds.append({"phase": phase["phase"], "training": int(train.sum()),
+                             "held": int(held.sum()),
+                             "rmse_m": float(np.sqrt(np.mean(fold_errors["M1"] ** 2))),
+                             "support_rate": support_rate, "coverage": coverage,
+                             "M0_rmse_m": float(np.sqrt(np.mean(fold_errors["M0"] ** 2))),
+                             "M2_rmse_m": float(np.sqrt(np.mean(fold_errors["M2"] ** 2)))})
+    if sparse_errors:
+        sparse = _error_summary(sparse_errors)
+        report["sparse"] = {"available": True, "phases": len(sparse_folds),
+                            "folds": sparse_folds, **sparse}
+        report["sparse_rmse_m"] = sparse["rmse_m"]
+        report["sparse_p50_m"] = sparse["p50_m"]
+        report["sparse_p95_m"] = sparse["p95_m"]
+        report["sparse_ablation"] = {
+            model: _error_summary(values)
+            for model, values in sparse_ablation.items() if len(values)}
+        report["sparse_scope"] = (
+            "supported-domain prediction: one lattice parity is held out and "
+            "every other tile stays in training, so the nearest training "
+            "observation stays inside the support distance; tile displacements, "
+            "not component positioning")
+    else:
+        report["sparse"] = {"available": False, "reason": "no evaluable phase"}
+    report["ablation"] = {
+        "quadrant": {model: _error_summary(values)
+                     for model, values in ablation.items() if len(values)}}
     return report
 
 def field_quality(field, panel_rows, *, extended: bool = False, bounds=None) -> dict:
@@ -742,7 +878,8 @@ def build_quality_report(planimetric, computation, world, thermal_ortho, *,
         "performance": dict(timings or {}),
     }
     if extended:
-        report["field"]["block_holdout"] = block_holdout_quality(planimetric)
+        report["field"]["block_holdout"] = block_holdout_quality(
+            planimetric, bounds=computation.thermal_bounds)
     # Compatibility aliases for the first production quality schema.
     report["numerical"] = report["solver"]
     report["observations"] = report["observation"]
