@@ -43,18 +43,26 @@ def _geometry(east, north, bounds):
 
 
 def _side_features(inward, index, taper_m):
+    """Three coefficients per bin: normal offset, normal slope, tangent offset.
+
+    In the side frame the correction is
+    ``phi(s) * [(a_n + b_n s) n_hat + a_t t_hat]``, so each parameter owns one
+    nonzero column.  The former six-column layout carried three structurally
+    zero columns, which left the local design rank-deficient (``cond = inf``)
+    and pushed the fit onto the minimum-norm solution.
+    """
     inward = np.asarray(inward, float)
     phi = np.maximum(0.0, 1.0 - inward / float(taper_m)) ** 2
     size = len(inward)
-    design = np.zeros((2 * size, 6), float)
+    design = np.zeros((2 * size, 3), float)
     normal = _NORMALS[index]
     tangent = _TANGENTS[index]
     design[:size, 0] = phi * normal[0]
-    design[:size, 1] = phi * tangent[0]
-    design[:size, 2] = phi * inward * normal[0]
-    design[size:, 3] = phi * normal[1]
-    design[size:, 4] = phi * tangent[1]
-    design[size:, 5] = phi * inward * normal[1]
+    design[:size, 1] = phi * inward * normal[0]
+    design[:size, 2] = phi * tangent[0]
+    design[size:, 0] = phi * normal[1]
+    design[size:, 1] = phi * inward * normal[1]
+    design[size:, 2] = phi * tangent[1]
     return design
 
 
@@ -62,17 +70,17 @@ def _features(east, north, bounds, side, inward, taper_m):
     side = np.asarray(side, int)
     phi = np.maximum(0.0, 1.0 - inward / float(taper_m)) ** 2
     size = len(np.asarray(east))
-    design = np.zeros((2 * size, 6), float)
+    design = np.zeros((2 * size, 3), float)
     for index in range(4):
         active = phi * (side == index)
         normal = _NORMALS[index]
         tangent = _TANGENTS[index]
         design[:size, 0] += active * normal[0]
-        design[:size, 1] += active * tangent[0]
-        design[:size, 2] += active * inward * normal[0]
-        design[size:, 3] += active * normal[1]
-        design[size:, 4] += active * tangent[1]
-        design[size:, 5] += active * inward * normal[1]
+        design[:size, 1] += active * inward * normal[0]
+        design[:size, 2] += active * tangent[0]
+        design[size:, 0] += active * normal[1]
+        design[size:, 1] += active * inward * normal[1]
+        design[size:, 2] += active * tangent[1]
     return design
 
 
@@ -139,10 +147,10 @@ def _fit_local(field, bounds):
             ])
             augmented = np.vstack([
                 local_features * row_weight,
-                np.sqrt(float(DEFAULT_RIDGE)) * np.eye(6),
+                np.sqrt(float(DEFAULT_RIDGE)) * np.eye(3),
             ])
             coefficients = np.linalg.lstsq(
-                augmented, np.concatenate([target, np.zeros(6)]),
+                augmented, np.concatenate([target, np.zeros(3)]),
                 rcond=None)[0]
             error = residual[selected].ravel() - local_features @ coefficients
             magnitude = np.hypot(error[0::2], error[1::2])

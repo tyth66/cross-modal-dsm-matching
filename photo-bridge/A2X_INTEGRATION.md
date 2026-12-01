@@ -41,16 +41,16 @@ python3 tools/run_3d_residual_mapping_pipeline.py --result-dir <run> \
   --visible-dsm ... --thermal-dsm ... --visible-ortho ... --thermal-ortho ...
 ```
 
-A2-X 算子（冻结 r=3 实现）：
+A2-X 算子：
 
 ```text
-Σ_i = B C_i^local B^T + r² Σ_k π_ik δ_ik δ_ik^T + σ0² I
+Σ_i = B [ Σ_k π_ik (C_ik^px + δ_ik δ_ik^T) ] B^T + σ0² I
 B = diag(r, -r),  π_ik = softmax(50 ρ_ik),  r = 0.1 m, σ0 = 0.05 m
 ```
 
 - 决策搜索半径保持 2 m；3 m 风险池只改观测精度；
 - 结构重排确认的 tile 保留候选自身协方差；其余 tile 使用上式；
-- 局部 Hessian 转到 EN，候选散布沿用冻结工件的搜索帧；A0 mixture 路径未改；
+- 局部 Hessian 与候选散布在搜索帧内相加后统一变到 EN；修复前散布项未过 `B`，E/N 相关项符号与局部项相反，2026-12-01 已修正。A0 mixture 路径未改；
 - CLI 默认使用 2% 面积目标、不设固定 40 m 上限（run296 = 41.8 m），`--planimetric-tile-m` 仅作可选上限；
 - `shadow_a2x=True` 继续以 A0 交付并记录 A0/A2-X 差异；
 - A2-X 的 records、accepted、ambiguous、invalid_displacements、漂移域和结构状态与 A0 逐站一致（见验收 JSON）。
@@ -91,7 +91,7 @@ run296 A0 数值等价（与生产场同一算子重建）：
 
 ## 5. 六站验收
 
-冻结基线与当前工作区逐站逐点比较：
+冻结基线与当前工作区逐站逐点比较（**修复前算子**；2026-12-01 修正 E/N 相关项符号后，A2-X 坐标相对冻结基线最大变化为 run296 1.63 px ≈ 31 mm、run302 3.91 px ≈ 66 mm，A0 不变）：
 
 | 站 | 面板 | A0 坐标最大差 | A2-X 坐标最大差 | A0/A2-X 保守变化 |
 |---|---:|---:|---:|---:|
@@ -102,9 +102,9 @@ run296 A0 数值等价（与生产场同一算子重建）：
 | run296 | 8,295 | 0.0 | 0.0 | 0 |
 | run302 | 915 | 0.0 | 0.0 | 0 |
 
-（差值在 1e-15 m 量级，表中按 0 计。）
+（差值在 1e-15 m 量级，表中按 0 计。该等价性只对修复前算子成立。）
 
-参考点：
+参考点（30 个目视点，修复前算子测得；验证点集已在清理中删除，修复后需重建才能复评）：
 
 | 指标 | A0 | A2-X r=3 | 冻结目标 |
 |---|---:|---:|---:|
@@ -144,4 +144,3 @@ python3 tools/run_3d_residual_mapping_pipeline.py --result-dir outputs/run296 \
 - `outputs/a2x_integration/acceptance_summary.json`：六站验收、决策不变量、GLS 等价、性能；
 - `outputs/a2x_integration/quality_run296_a0_basic.json` / `quality_run296_a0_extended.json` / `quality_run296_a2x_basic.json`：质量报告示例；
 - 复跑脚本：`tools/run_3d_residual_mapping_pipeline.py`。
-

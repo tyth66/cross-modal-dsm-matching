@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from registration_algorithms.boundary_field import evaluate_boundary_field
+from registration_algorithms.boundary_field import _side_features, evaluate_boundary_field
 from registration_algorithms.residual_model import fit_regularized_field
 
 
@@ -59,6 +59,16 @@ def test_boundary_field_leaves_interior_unchanged():
     assert not applied[0]
     np.testing.assert_allclose(de, base_e)
     np.testing.assert_allclose(dn, base_n)
+
+
+def test_side_design_has_three_identifiable_columns():
+    """Each bin fits normal offset, normal slope and tangent offset only."""
+    inward = np.linspace(0.0, 20.0, 12)
+    for side in range(4):
+        design = _side_features(inward, side, 80.0)
+        assert design.shape == (24, 3)
+        assert np.linalg.matrix_rank(design) == 3
+        assert np.isfinite(np.linalg.cond(design))
 
 
 def test_boundary_field_accepts_precomputed_base():

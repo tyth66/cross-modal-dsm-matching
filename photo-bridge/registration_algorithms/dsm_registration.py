@@ -121,6 +121,10 @@ def observation_covariance(candidates, resolution, model="mixture",
     ``mixture`` uses peak scatter, ``local`` uses the peak's inverse Hessian,
     and ``selected`` adds candidate-local covariance and scatter about the
     selected displacement. All add a sigma0 floor.
+
+    Every risk term is expressed in the search (pixel-shift) frame and mapped
+    to EN by the same 2x2 transform, so east/north correlation keeps one
+    frame: ``Sigma = B M B^T + sigma0^2 I``.
     """
     scores = np.asarray([item["cc"] for item in candidates], float)
     shifts = np.asarray([[item["sx"], item["sy"]] for item in candidates], float)
@@ -140,18 +144,18 @@ def observation_covariance(candidates, resolution, model="mixture",
         centered = shifts - mean
         covariance_px = (centered.T * pi) @ centered
     elif model == "selected":
-        # Frozen A2-X r=3 convention: the local Hessian is transformed to
-        # EN, while the candidate scatter stays in the search (pixel-shift)
-        # frame.  This is the exact operator the frozen six-station A2-X
-        # artifacts were produced with; the A0 mixture path below keeps the
-        # original EN transform unchanged.
+        # A2-X r=3.  The selected peak's local covariance C_k and the
+        # candidate offsets delta_k are both search-frame quantities, so they
+        # share one transform:
+        #   Sigma = B [sum_k pi_k (C_k + delta_k delta_k^T)] B^T + sigma0^2 I
+        # Mixing a transformed local term with an untransformed scatter term
+        # flipped the sign of the east/north correlation only.
         local = np.asarray([item["covariance_px"] for item in candidates],
                            float)
-        local_world = pixel_covariance_to_world(
-            np.einsum("k,kij->ij", pi, local), resolution)
         delta = shifts - selected_px
-        scatter_search = (delta.T * pi) @ delta
-        return (local_world + (resolution ** 2) * scatter_search
+        covariance_px = (np.einsum("k,kij->ij", pi, local)
+                         + (delta.T * pi) @ delta)
+        return (pixel_covariance_to_world(covariance_px, resolution)
                 + (SIGMA0_M ** 2) * np.eye(2))
     else:
         raise ValueError("unknown observation risk model: %s" % model)

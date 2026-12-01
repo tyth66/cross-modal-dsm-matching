@@ -49,12 +49,31 @@ def test_a2x_uses_final_peak_and_east_north_covariance():
     assert (updated["dx_m"], updated["dy_m"]) == (0.0, -0.2)
     assert row["sigma_en"] == 0.0 and "sigma_e" not in row
 
-    # Frozen A2-X r=3 scatter is evaluated in the search frame; the local
-    # Hessian is transformed to EN.  Pinning this sign keeps the production
-    # operator identical to the frozen six-station artifacts.
+    # Every A2-X risk term lives in the search frame and shares one
+    # pixel-to-EN transform: scatter [[2, 2], [2, 2]] px^2 becomes
+    # B M B^T = [[0.02, -0.02], [-0.02, 0.02]] m^2, i.e. the same sign as the
+    # local Hessian term.  Pinning it keeps the two frames from mixing again.
     covariance = observation_covariance(
         [candidate(0, 0, 0.9), candidate(2, 2, 0.9)], 0.1, "selected")
-    assert covariance[0, 1] == pytest.approx(0.02)
+    assert covariance[0, 1] == pytest.approx(-0.02)
+    assert covariance[0, 0] == pytest.approx(0.01 + 0.02 + SIGMA0_M ** 2)
+
+
+def test_selected_risk_maps_every_term_through_one_transform():
+    local_a = np.array([[1.5, 0.4], [0.4, 0.7]])
+    local_b = np.array([[0.6, -0.2], [-0.2, 1.1]])
+    candidates = [candidate(1.0, -2.0, 0.8, local_a),
+                  candidate(4.0, 1.0, 0.7, local_b)]
+    shifts = np.array([[1.0, -2.0], [4.0, 1.0]])
+    weights = np.exp(50.0 * (np.array([0.8, 0.7]) - 0.8))
+    weights /= weights.sum()
+    local = weights[0] * local_a + weights[1] * local_b
+    delta = shifts - shifts[0]
+    covariance_px = local + (delta.T * weights) @ delta
+    transform = np.diag([0.1, -0.1])
+    expected = transform @ covariance_px @ transform.T + SIGMA0_M ** 2 * np.eye(2)
+    np.testing.assert_allclose(
+        observation_covariance(candidates, 0.1, "selected"), expected, atol=1e-15)
 
 
 def test_a2x_keeps_structure_confirmed_local_covariance():
