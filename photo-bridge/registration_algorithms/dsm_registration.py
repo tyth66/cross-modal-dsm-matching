@@ -114,6 +114,51 @@ def pixel_covariance_to_world(covariance_px, resolution):
     return flip @ np.asarray(covariance_px, float) @ flip.T
 
 
+def observation_covariance(candidates, resolution, model="mixture",
+                           selected=None):
+    """Per-tile observation covariance under a risk model.
+
+    ``mixture`` uses peak scatter, ``local`` uses the peak's inverse Hessian,
+    and ``selected`` adds candidate-local covariance and scatter about the
+    selected displacement. All add a sigma0 floor.
+    """
+    scores = np.asarray([item["cc"] for item in candidates], float)
+    shifts = np.asarray([[item["sx"], item["sy"]] for item in candidates], float)
+    logits = SOFTMAX_BETA * (scores - float(np.max(scores)))
+    pi = np.exp(logits)
+    pi /= max(float(np.sum(pi)), 1e-12)
+    if selected is None:
+        selected_px = shifts[0]
+    else:
+        selected_px = np.array([float(selected[0]) / resolution,
+                                -float(selected[1]) / resolution])
+    if model == "local":
+        index = int(np.argmin(np.linalg.norm(shifts - selected_px, axis=1)))
+        covariance_px = np.asarray(candidates[index]["covariance_px"], float)
+    elif model == "mixture":
+        mean = pi @ shifts
+        centered = shifts - mean
+        covariance_px = (centered.T * pi) @ centered
+    elif model == "selected":
+        # Frozen A2-X r=3 convention: the local Hessian is transformed to
+        # EN, while the candidate scatter stays in the search (pixel-shift)
+        # frame.  This is the exact operator the frozen six-station A2-X
+        # artifacts were produced with; the A0 mixture path below keeps the
+        # original EN transform unchanged.
+        local = np.asarray([item["covariance_px"] for item in candidates],
+                           float)
+        local_world = pixel_covariance_to_world(
+            np.einsum("k,kij->ij", pi, local), resolution)
+        delta = shifts - selected_px
+        scatter_search = (delta.T * pi) @ delta
+        return (local_world + (resolution ** 2) * scatter_search
+                + (SIGMA0_M ** 2) * np.eye(2))
+    else:
+        raise ValueError("unknown observation risk model: %s" % model)
+    return (pixel_covariance_to_world(covariance_px, resolution)
+            + (SIGMA0_M ** 2) * np.eye(2))
+
+
 def _competing_separation(candidates, resolution, cc_margin=0.02):
     """Max spatial separation among peaks within cc_margin of the best."""
     if not candidates:
@@ -130,7 +175,10 @@ def _register_tile(visible, thermal, joint, transform, resolution,
                    tile: int, row: int, column: int, top: int, left: int,
                    prior_radius_m: float = 2.0,
                    min_valid_fraction: float = 0.5,
-                   covariance_fn=None, structure_candidates: bool = False):
+                   structure_candidates: bool = False,
+                   risk_model: str = "mixture",
+                   risk_radius_m: float | None = None,
+                   collect_risk_radius_m: float | None = None):
     """Register one tile and return it as an observation.
 
     The ECC search is computed over the candidate-dependent common mask, not
@@ -165,7 +213,7 @@ def _register_tile(visible, thermal, joint, transform, resolution,
     peaks = masked_ecc_peaks(surface[1])
     forward = masked_ecc_candidates(
         first, second, mask, resolution, top_k=5,
-        prior=prior, radius_px=radius_px, covariance_fn=covariance_fn,
+        prior=prior, radius_px=radius_px,
         surface=surface, peaks=peaks)
     if not forward:
         return None
@@ -188,7 +236,8 @@ def _register_tile(visible, thermal, joint, transform, resolution,
             prior=prior, radius_px=radius_px, surface=surface, peaks=peaks)
         structure_pool = [{"dx_m": float(item["sx"] * resolution),
                            "dy_m": float(-item["sy"] * resolution),
-                           "covariance_px": item["covariance_px"]}
+                           "covariance_px": item["covariance_px"],
+                           "rho": float(item["cc"])}
                           for item in extended]
     alias_conflict = bool(
         np.isfinite(global_cc)
@@ -235,16 +284,21 @@ def _register_tile(visible, thermal, joint, transform, resolution,
 
     competing_separation_m = _competing_separation(forward, resolution)
 
-    scores = np.asarray([item["cc"] for item in forward], float)
-    shifts_px = np.asarray([[item["sx"], item["sy"]] for item in forward], float)
-    logits = SOFTMAX_BETA * (scores - float(np.max(scores)))
-    pi = np.exp(logits)
-    pi /= max(float(np.sum(pi)), 1e-12)
-    mean_shift = pi @ shifts_px
-    centered = shifts_px - mean_shift
-    covariance_px = (centered.T * pi) @ centered
-    covariance_candidate = pixel_covariance_to_world(covariance_px, resolution)
-    covariance = covariance_candidate + (SIGMA0_M ** 2) * np.eye(2)
+    pool = forward
+    model = "selected" if risk_model == "selected" else risk_model
+    wider_risk = risk_radius_m is not None and risk_radius_m > prior_radius_m + 1e-9
+    radius_m = risk_radius_m if wider_risk else collect_risk_radius_m
+    risk_candidates = []
+    if radius_m is not None:
+        risk_candidates = masked_ecc_candidates(
+            first, second, mask, resolution, top_k=64,
+            prior=prior, radius_px=max(8.0, radius_m / resolution),
+            surface=surface, peaks=peaks)
+    if wider_risk:
+        pool = risk_candidates
+        model = "selected"
+    covariance = observation_covariance(pool, resolution, model,
+                                        selected=(dx, dy))
     sigma_e = float(np.sqrt(max(covariance[0, 0], 0.0)))
     sigma_n = float(np.sqrt(max(covariance[1, 1], 0.0)))
     sigma_en = float(covariance[0, 1])
@@ -275,6 +329,11 @@ def _register_tile(visible, thermal, joint, transform, resolution,
         "candidate_count": len(forward),
         "candidates": forward,
         "structure_candidates": structure_pool,
+        "risk_candidates": [{"dx_m": float(item["sx"] * resolution),
+                             "dy_m": float(-item["sy"] * resolution),
+                             "rho": float(item["cc"]),
+                             "covariance_px": item["covariance_px"]}
+                            for item in risk_candidates],
         "candidate_mode_count": int(mode_quality["mode_count"]),
         "candidate_top_mass": float(mode_quality["top_mass"]),
         "candidate_second_mass": float(mode_quality["second_mass"]),
@@ -552,16 +611,16 @@ def _edge_tasks(height, width, tile, step, pad):
 def register(visible, thermal, joint, transform, resolution,
              tile_m: float, step_m: float, workers: int = 1,
              prior_radius_m: float = 2.0, include_boundary: bool = False,
-             apply_domain: bool = True, covariance_fn=None,
-             structure_candidates: bool = False):
+             structure_candidates: bool = False,
+             risk_model: str = "mixture",
+             risk_radius_m: float | None = None,
+             collect_risk_radius_m: float | None = None):
     tile = int(round(tile_m / resolution))
     step = int(round(step_m / resolution))
     height, width = joint.shape
     if height < tile or width < tile:
         print("register: raster %dx%d is smaller than one %dpx tile; no tiles"
               % (width, height, tile))
-        if not apply_domain:
-            return [], {"rejected": 0, "estimator": "raw"}
         return apply_displacement_domain([])
     # The +1 makes the final full tile eligible when the usable extent is an
     # exact multiple of the step; without it the last row/column was dropped.
@@ -573,8 +632,10 @@ def register(visible, thermal, joint, transform, resolution,
         return _register_tile(visible, thermal, joint, transform,
                               resolution, tile, row, column, top, left,
                               prior_radius_m=prior_radius_m,
-                              covariance_fn=covariance_fn,
-                              structure_candidates=structure_candidates)
+                              structure_candidates=structure_candidates,
+                              risk_model=risk_model,
+                              risk_radius_m=risk_radius_m,
+                              collect_risk_radius_m=collect_risk_radius_m)
     workers = max(1, int(workers))
     if workers > 1 and len(tasks) > 1:
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -590,8 +651,10 @@ def register(visible, thermal, joint, transform, resolution,
                     visible, thermal, joint, transform, resolution,
                     tile, 0, 0, task["top"], task["left"],
                     prior_radius_m=prior_radius_m, min_valid_fraction=0.50,
-                    covariance_fn=covariance_fn,
-                    structure_candidates=structure_candidates)
+                    structure_candidates=structure_candidates,
+                    risk_model=risk_model,
+                    risk_radius_m=risk_radius_m,
+                    collect_risk_radius_m=collect_risk_radius_m)
                 if record is None:
                     return None
                 sample = transform * (task["sample_x"] + 0.5,
@@ -624,8 +687,10 @@ def register(visible, thermal, joint, transform, resolution,
                     padded_visible, padded_thermal, padded_joint,
                     padded_transform, resolution, tile, 0, 0, top, left,
                     prior_radius_m=prior_radius_m, min_valid_fraction=0.25,
-                    covariance_fn=covariance_fn,
-                    structure_candidates=structure_candidates)
+                    structure_candidates=structure_candidates,
+                    risk_model=risk_model,
+                    risk_radius_m=risk_radius_m,
+                    collect_risk_radius_m=collect_risk_radius_m)
             if workers > 1 and len(edge_tasks) > 1:
                 with ThreadPoolExecutor(max_workers=workers) as pool:
                     edge_results = list(pool.map(process_edge, edge_tasks))
@@ -633,6 +698,4 @@ def register(visible, thermal, joint, transform, resolution,
                 edge_results = [process_edge(task) for task in edge_tasks]
             results.extend(edge_results)
     raw = [record for record in results if record is not None]
-    if not apply_domain:
-        return raw, {"rejected": 0, "estimator": "raw"}
     return apply_displacement_domain(raw)

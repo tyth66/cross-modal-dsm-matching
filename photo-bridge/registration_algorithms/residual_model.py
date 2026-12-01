@@ -8,6 +8,8 @@ import numpy as np
 from scipy.spatial import ConvexHull, QhullError, cKDTree
 from scipy.spatial.distance import cdist
 
+from .gls import solve_regularized_rbf as _solve_gls_rbf
+
 
 def field_support_mask(delta_e, delta_n, weight, nearest, max_distance_m):
     """Shared support contract for height sampling and horizontal mapping."""
@@ -197,11 +199,27 @@ def _observation_precision(rows):
     return a / scale, b / scale, d / scale
 
 
+def _solve_regularized_rbf(kernel, residual, precision, ridge, diagnostics=None,
+                           spectral_diagnostics=False):
+    """Solve the production two-axis GLS system for a given kernel design.
+
+    Matrix construction, the linear solve and the numerical diagnostics live
+    in registration_algorithms.gls; this wrapper keeps the historical
+    private name used by the field fit and the audit scripts.
+    """
+    coefficients, _, _ = _solve_gls_rbf(
+        kernel, residual, precision, ridge,
+        diagnostics_out=diagnostics,
+        extended=bool(spectral_diagnostics))
+    return coefficients
+
+
 def fit_regularized_field(rows: Iterable[dict], tile_m: float,
                           max_distance_m: float = 30.0,
                           kernel_length_m: float | None = None,
                           ridge: float = 0.1,
-                          normalize_coverage: bool = True):
+                          normalize_coverage: bool = True, *, diagnostics: dict | None = None,
+                          spectral_diagnostics: bool = False):
     """Fit global similarity + covariance-weighted RBF residual.
 
     The RBF residual is fitted by generalized least squares using each tile's
@@ -250,25 +268,12 @@ def fit_regularized_field(rows: Iterable[dict], tile_m: float,
     residual = np.column_stack([delta_e, delta_n]) - (
         centered @ gradient.T + translation)
     fit_weights = weights * np.where(inliers, 1.0, 0.2)
-    fit_residual = residual
     distances = np.hypot(centers[:, None, 0] - centers[None, :, 0],
                          centers[:, None, 1] - centers[None, :, 1])
     kernel = np.exp(-0.5 * (distances / kernel_length_m) ** 2)
-    a, b, d = _observation_precision(rows)
-    a = a * fit_weights
-    b = b * fit_weights
-    d = d * fit_weights
-    identity = np.eye(len(centers))
-    m_ee = kernel.T @ (a[:, None] * kernel) + float(ridge) * identity
-    m_en = kernel.T @ (b[:, None] * kernel)
-    m_nn = kernel.T @ (d[:, None] * kernel) + float(ridge) * identity
-    rhs_e = kernel.T @ (a * fit_residual[:, 0] + b * fit_residual[:, 1])
-    rhs_n = kernel.T @ (b * fit_residual[:, 0] + d * fit_residual[:, 1])
-    solution = np.linalg.solve(
-        np.block([[m_ee, m_en], [m_en, m_nn]]),
-        np.concatenate([rhs_e, rhs_n]))
-    coefficients = np.column_stack([solution[:len(centers)],
-                                    solution[len(centers):]])
+    precision = tuple(value * fit_weights for value in _observation_precision(rows))
+    coefficients = _solve_regularized_rbf(kernel, residual, precision, ridge,
+                                          diagnostics, spectral_diagnostics)
     tiles = [{
         "east": float(east[i]), "north": float(north[i]), "cc": float(cc_raw[i]),
         "residual_e": float(residual[i, 0]), "residual_n": float(residual[i, 1]),

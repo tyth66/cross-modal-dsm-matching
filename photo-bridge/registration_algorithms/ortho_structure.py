@@ -185,7 +185,8 @@ def adjudicate(desc, candidates):
     return {"status": status, "east": float(offsets[best][0]),
             "north": float(offsets[best][1]), "score": float(scores[best]),
             "margin": margin, "mass": float(mass),
-            "diversity": float(diversity), "index": best}
+            "diversity": float(diversity), "index": best,
+            "scores": [float(value) for value in scores]}
 
 
 class OrthoStructureReranker:

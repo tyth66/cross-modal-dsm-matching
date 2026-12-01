@@ -15,21 +15,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from registration_algorithms.application import (
     FinalPipelineInputs, PlanimetricInputs, run_final_pipeline,
 )
+from registration_algorithms.application.planimetric import A2X_RISK_MODEL
 from registration_algorithms.io_utils import load_json
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TOOLS = REPO_ROOT / "cross-modal-dsm-matching/photo-bridge/tools"
 DEFAULT_VISIBLE_DSM = (REPO_ROOT / "cross-modal-dsm-matching/ortho-data"
-                       / "visible_test_run_277_station_141/map/dsm.tif")
+                       / "station_141_run_277/visible_dsm.tif")
 DEFAULT_THERMAL_DSM = (REPO_ROOT / "cross-modal-dsm-matching/ortho-data"
-                       / "thermal_test_run_277_station_141/map/dsm.tif")
+                       / "station_141_run_277/thermal_dsm.tif")
 DEFAULT_VISIBLE_ORTHO = (REPO_ROOT / "cross-modal-dsm-matching/ortho-data"
-                         / "visible_test_run_277_station_141/map/result.tif")
+                         / "station_141_run_277/visible_ortho.tif")
 DEFAULT_THERMAL_ORTHO = (REPO_ROOT / "cross-modal-dsm-matching/ortho-data"
-                         / "thermal_test_run_277_station_141/map/result.tif")
+                         / "station_141_run_277/thermal_ortho.tif")
 PLANIMETRIC_RESOLUTION_M = 0.1
-PLANIMETRIC_TILE_M = 40.0
-PLANIMETRIC_STEP_M = 20.0
+PLANIMETRIC_TILE_M = None
+PLANIMETRIC_STEP_M = None
 PLANIMETRIC_FIELD_MAX_DISTANCE_M = 30.0
 PLANIMETRIC_WORKERS = min(8, os.cpu_count() or 1)
 
@@ -46,12 +47,17 @@ class PipelineConfig:
     panels_json: Path | None = None
     grid_step: int = 16
     planimetric_resolution_m: float = PLANIMETRIC_RESOLUTION_M
-    planimetric_tile_m: float = PLANIMETRIC_TILE_M
-    planimetric_step_m: float = PLANIMETRIC_STEP_M
+    planimetric_tile_m: float | None = PLANIMETRIC_TILE_M
+    planimetric_step_m: float | None = PLANIMETRIC_STEP_M
     planimetric_field_max_distance_m: float = PLANIMETRIC_FIELD_MAX_DISTANCE_M
     planimetric_workers: int = PLANIMETRIC_WORKERS
     planimetric_regularized_kernel_m: float | None = None
     planimetric_regularized_ridge: float = 0.1
+    risk_model: str = "mixture"
+    shadow_a2x: bool = False
+    spectral_qa: bool = False
+    quality_level: str = "basic"
+    quality_json: Path | None = None
 
     def __post_init__(self):
         if self.grid_step < 1:
@@ -60,10 +66,15 @@ class PipelineConfig:
             raise ValueError("planimetric_workers must be positive")
         if not self.planimetric_regularized_ridge > 0.0:
             raise ValueError("planimetric_regularized_ridge must be positive")
+        if self.quality_level not in ("off", "basic", "extended"):
+            raise ValueError("quality_level must be off, basic or extended")
         # Same contract as PlanimetricInputs: every scale parameter must be a
         # strictly positive number (NaN included).
         for name in ("planimetric_resolution_m", "planimetric_tile_m",
                      "planimetric_step_m", "planimetric_field_max_distance_m"):
+            if name in ("planimetric_tile_m", "planimetric_step_m") \
+                    and getattr(self, name) is None:
+                continue
             if not getattr(self, name) > 0:
                 raise ValueError("%s must be positive" % name)
 
@@ -115,11 +126,16 @@ def run_pipeline(config: PipelineConfig) -> dict:
             ecc_workers=config.planimetric_workers,
             regularized_kernel_m=config.planimetric_regularized_kernel_m,
             regularized_ridge=config.planimetric_regularized_ridge,
+            risk_model=config.risk_model,
+            shadow_a2x=config.shadow_a2x,
+            spectral_qa=config.spectral_qa,
         ),
         visible_ortho=config.visible_ortho,
         thermal_ortho=config.thermal_ortho,
         output_json=mapping_out / "visible_to_thermal_mapping_result.json",
         grid_step=config.grid_step,
+        quality_level=config.quality_level,
+        quality_json=config.quality_json,
     ))
     return {
         "pipeline": "visible_world_planimetric_position_mapping",
@@ -145,12 +161,21 @@ def main(argv=None) -> int:
     parser.add_argument("--thermal-ortho", type=Path, default=DEFAULT_THERMAL_ORTHO)
     parser.add_argument("--grid-step", type=int, default=16)
     parser.add_argument("--planimetric-resolution-m", type=float, default=PLANIMETRIC_RESOLUTION_M)
-    parser.add_argument("--planimetric-tile-m", type=float, default=PLANIMETRIC_TILE_M)
-    parser.add_argument("--planimetric-step-m", type=float, default=PLANIMETRIC_STEP_M)
+    parser.add_argument("--planimetric-tile-m", type=float, default=PLANIMETRIC_TILE_M,
+                        help="Optional tile upper bound; default uses the 2%% area target.")
+    parser.add_argument("--planimetric-step-m", type=float, default=PLANIMETRIC_STEP_M,
+                        help="Accepted for compatibility; production step is tile/2.")
     parser.add_argument("--planimetric-field-max-distance-m", type=float, default=PLANIMETRIC_FIELD_MAX_DISTANCE_M)
     parser.add_argument("--planimetric-workers", type=int, default=PLANIMETRIC_WORKERS)
     parser.add_argument("--regularized-kernel-m", type=float, default=None)
     parser.add_argument("--regularized-ridge", type=float, default=0.1)
+    parser.add_argument("--risk-model", choices=("mixture", A2X_RISK_MODEL), default="mixture")
+    parser.add_argument("--shadow-a2x", action="store_true", help="Compare A2-X while delivering A0.")
+    parser.add_argument("--spectral-qa", action="store_true", help="Include normal-matrix spectrum diagnostics.")
+    parser.add_argument("--quality-level", choices=("off", "basic", "extended"),
+                        default="basic", help="Quality report level (default: basic).")
+    parser.add_argument("--quality-json", type=Path, default=None,
+                        help="Optional standalone quality report JSON.")
     args = parser.parse_args(argv)
     mapping_root = (args.mapping_root or args.out_dir or Path.cwd() / "mapping").resolve()
     out_dir = (args.out_dir or mapping_root / "pipeline").resolve()
@@ -167,6 +192,8 @@ def main(argv=None) -> int:
         planimetric_workers=args.planimetric_workers,
         planimetric_regularized_kernel_m=args.regularized_kernel_m,
         planimetric_regularized_ridge=args.regularized_ridge,
+        risk_model=args.risk_model, shadow_a2x=args.shadow_a2x, spectral_qa=args.spectral_qa,
+        quality_level=args.quality_level, quality_json=args.quality_json,
     )
     summary = run_pipeline(config)
     print(json.dumps(summary, ensure_ascii=False, indent=1))

@@ -10,10 +10,12 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping
+from time import perf_counter
 
 from .artifacts import write_json
 from .mapping import MappingInputs, compute_mapping, mapping_result_payload
-from .planimetric import PlanimetricInputs, estimate_planimetric
+from .planimetric import A2X_RISK_MODEL, A2X_RISK_RADIUS_M, PlanimetricInputs, estimate_planimetric
+from .quality import build_quality_report, shadow_quality
 
 
 @dataclass(frozen=True)
@@ -24,6 +26,8 @@ class FinalPipelineInputs:
     thermal_ortho: Path
     output_json: Path
     grid_step: int = 16
+    quality_level: str = "basic"
+    quality_json: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -50,8 +54,10 @@ def planimetric_provenance(result) -> dict:
             "step_px": int(tiling.step_px),
             "overlap_width_m": float(tiling.overlap_width_m),
             "overlap_height_m": float(tiling.overlap_height_m),
-            "requested_tile_m": float(tiling.requested_tile_m),
-            "requested_step_m": float(tiling.requested_step_m),
+            "requested_tile_m": (None if tiling.requested_tile_m is None
+                                 else float(tiling.requested_tile_m)),
+            "requested_step_m": (None if tiling.requested_step_m is None
+                                 else float(tiling.requested_step_m)),
         },
         "field_support": {
             "max_distance_m": float(field_support.max_distance_m),
@@ -69,15 +75,24 @@ def planimetric_provenance(result) -> dict:
 
 def run_final_pipeline(inputs: FinalPipelineInputs) -> FinalPipelineResult:
     stages: list[dict] = []
+    if inputs.quality_level not in ("off", "basic", "extended"):
+        raise ValueError("quality_level must be off, basic or extended")
+    started = perf_counter()
     planimetric_inputs = replace(inputs.planimetric,
                                  visible_ortho=inputs.visible_ortho,
                                  thermal_ortho=inputs.thermal_ortho)
+    if inputs.quality_level == "extended" and not planimetric_inputs.spectral_qa:
+        planimetric_inputs = replace(planimetric_inputs, spectral_qa=True)
     planimetric = estimate_planimetric(planimetric_inputs)
+    planimetric_seconds = perf_counter() - started
     provenance = planimetric_provenance(planimetric)
+    provenance["risk_model"] = planimetric_inputs.risk_model
+    provenance["risk_radius_m"] = (A2X_RISK_RADIUS_M
+                                   if planimetric_inputs.risk_model == A2X_RISK_MODEL
+                                   else None)
     field = planimetric.field
-    del planimetric
     stages.append({"stage": "planimetric_residual", "in_memory": True})
-    computation = compute_mapping(MappingInputs(
+    mapping_inputs = MappingInputs(
         visible_world=inputs.world,
         field=field,
         visible_ortho=inputs.visible_ortho,
@@ -86,7 +101,44 @@ def run_final_pipeline(inputs: FinalPipelineInputs) -> FinalPipelineResult:
         residual_model_path=Path("in_memory"),
         grid_step=inputs.grid_step,
         grid_mode="summary",
-    ))
+        shadow_field=planimetric.shadow_field,
+    )
+    computation = compute_mapping(mapping_inputs)
+    mapping_seconds = perf_counter() - started - planimetric_seconds
+    quality_started = perf_counter()
+    try:
+        quality = build_quality_report(
+            planimetric, computation, inputs.world, inputs.thermal_ortho,
+            level=inputs.quality_level,
+            timings={"planimetric_s": planimetric_seconds,
+                     "mapping_s": mapping_seconds},
+            resolution_m=float(planimetric_inputs.resolution_m))
+    except Exception as exc:
+        quality = {"schema": "dsm_registration_quality/v2",
+                   "level": inputs.quality_level,
+                   "error": "%s: %s" % (type(exc).__name__, exc)}
+    quality_seconds = perf_counter() - quality_started
+    if quality is not None:
+        performance = quality.setdefault("performance", {})
+        performance["quality_s"] = quality_seconds
+        performance["total_s"] = quality_seconds + planimetric_seconds + mapping_seconds
+        computation.summary["quality_diagnostics"] = quality
+        if inputs.quality_json is not None:
+            try:
+                write_json(inputs.quality_json, quality, compact=True)
+            except Exception as exc:
+                quality["write_error"] = "%s: %s" % (type(exc).__name__, exc)
+    if planimetric_inputs.shadow_a2x:
+        try:
+            computation.summary["shadow_risk"] = {
+                "risk_model": A2X_RISK_MODEL, "risk_radius_m": A2X_RISK_RADIUS_M,
+                **shadow_quality(computation.panel_rows, computation.shadow_panel_rows),
+            }
+        except Exception as exc:
+            computation.summary["shadow_risk"] = {
+                "risk_model": A2X_RISK_MODEL, "risk_radius_m": A2X_RISK_RADIUS_M,
+                "error": "%s: %s" % (type(exc).__name__, exc),
+            }
     computation.summary["planimetric"] = provenance
     computation.summary["outputs"] = [str(inputs.output_json)]
     computation.summary["residual_model"] = "in_memory"

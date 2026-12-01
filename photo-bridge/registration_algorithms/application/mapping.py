@@ -32,6 +32,7 @@ class MappingInputs:
     field_chunk_workers: int = 2
     grid_mode: str = "full"
     thermal_dsm: Path | None = None
+    shadow_field: PlanimetricField | None = None
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,8 @@ class MappingComputation:
     grid: Mapping[str, np.ndarray]
     summary: dict
     thermal_resolution: float
+    shadow_panel_rows: tuple[dict, ...] = ()
+    thermal_bounds: tuple[float, float, float, float] = ()
 
 
 _COMPACT_GRID_KEYS = frozenset((
@@ -77,13 +80,16 @@ def compute_mapping(inputs: MappingInputs) -> MappingComputation:
             thermal_transform.f + thermal_transform.e * thermal_ortho.height,
             thermal_transform.f,
         )
-        panel_rows = panel_points(
-            inputs.visible_world, field, visible_ortho.transform,
+        panel_args = (visible_ortho.transform,
             thermal_transform, thermal_ortho.width, thermal_ortho.height,
-            thermal_coverage, inputs.field_max_distance_m,
-            boundary=thermal_bounds,
-            field_chunk_workers=inputs.field_chunk_workers,
-            coverage_transform=coverage_transform)
+            thermal_coverage, inputs.field_max_distance_m)
+        panel_options = dict(boundary=thermal_bounds,
+                             field_chunk_workers=inputs.field_chunk_workers,
+                             coverage_transform=coverage_transform)
+        panel_rows = panel_points(inputs.visible_world, field, *panel_args, **panel_options)
+        shadow_rows = (panel_points(inputs.visible_world, inputs.shadow_field,
+                                    *panel_args, **panel_options)
+                       if inputs.shadow_field is not None else ())
         grid = grid_mapping(
             inputs.visible_world, field, visible_ortho.transform,
             visible_ortho.width, visible_ortho.height,
@@ -193,6 +199,7 @@ def compute_mapping(inputs: MappingInputs) -> MappingComputation:
         "grid_field_shift_px": stats(
             np.hypot(grid["delta_e"][valid_grid], grid["delta_n"][valid_grid])
             / thermal_resolution),
+        "thermal_bounds_m": list(thermal_bounds),
     }
     if inputs.grid_mode == "summary":
         grid = {"grid_height": int(grid.get("grid_height", 0)),
@@ -201,7 +208,9 @@ def compute_mapping(inputs: MappingInputs) -> MappingComputation:
     elif inputs.grid_mode == "compact":
         grid = _compact_grid(grid)
     return MappingComputation(panel_rows=tuple(panel_rows), grid=grid,
-                              summary=summary, thermal_resolution=thermal_resolution)
+                              summary=summary, thermal_resolution=thermal_resolution,
+                              shadow_panel_rows=tuple(shadow_rows),
+                              thermal_bounds=tuple(thermal_bounds))
 
 MAPPING_POLICY = (
     "only components with thermal alpha > 0 at any of their five original "

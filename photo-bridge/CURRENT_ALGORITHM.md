@@ -2,9 +2,9 @@
 
 更新时间：2026-11-30
 
-测试：131 passed
+测试：135 passed（生产测试）
 
-2026-11-30 变更：入场漂移域改由候选无争议观测估计；原生正射结构重排接入生产（`structure_rerank`）；支撑改为凸包 + 距离，输出四级分级和坐标不确定度；边界修正增加局部质量门；重排解需通过入场域复核并使用候选自身协方差。
+2026-11-30 变更：入场漂移域改由候选无争议观测估计；原生正射结构重排默认开启（`structure_rerank`）；支撑改为凸包 + 距离，输出四级分级和坐标不确定度；边界修正增加局部质量门；重排解需通过入场域复核并使用候选自身协方差。
 
 2026-11-26 变更：tile 面积目标 1% → 2%；移除歧义 / alias 筛选分支，只保留二维位移域作为唯一观测筛选；`ambiguous`、`alias_conflict`、`candidate_mode_*`、`period_m` 仍逐 tile 记录，但只作诊断。
 
@@ -12,7 +12,6 @@
 
 2026-11-24 变更：位移域改为二维 KDE + mean-shift 99.5% 椭圆，删除逐轴 mode 域；歧义筛选改为二维候选 mode 质量；移除恒真的反向一致性检查与仅诊断的 `edge_confidence`；RBF 使用 ECC 2×2 协方差的广义加权残差；移除高通。
 
-2026-11-25 文档变更：新增全原始候选联合研究原型说明（`CANDIDATE_FIELD_EM.md`）；生产路径未切换。
 
 ## 1. 算法链路
 
@@ -35,8 +34,8 @@
 |---|---:|
 | 公共网格 | 0.1 m |
 | tile 面积 | 图像 2% |
-| tile（296） | 40.0 m（触 40 m 上限，实际面积 1.83%） |
-| step（296） | 20.0 m |
+| tile（296） | 41.8 m（2% 目标，不设上限） |
+| step（296） | 20.9 m |
 | tile（141） | 34.8 m |
 | step（141） | 17.4 m |
 | 重叠 | 50% |
@@ -114,23 +113,43 @@ w_i = cc_i · valid_i^1.5 / n_i · s_i
 
 ECC 的 2×2 协方差通过广义加权残差进入 RBF 拟合，是唯一 RBF 权重路径；不再提供标量权重回退。高通已从算法与 CLI 中移除。
 
+观测协方差有两条来源：默认取 top-5 候选的 softmax 加权散布（模式间不确定性）；结构重排替换的 tile 改用所选候选的归一化逆 Hessian 协方差（模式内，均值方差 1 px²）。两者尺度不同，替换 tile 的 GLS 权重约为无争议首峰的五分之一。
+
+### A2-X r=3（可选生产模式）
+
+`risk_model="a2x-r3"`（CLI `--risk-model a2x-r3`）保持决策搜索半径 2 m、选中位移、准入和结构重排不变，只用 3 m 风险池替换观测精度：
+
+```text
+Σ_i = B C_i^local B^T + r² Σ_k π_ik δ_ik δ_ik^T + σ0² I
+B = diag(r, -r)
+π_ik = softmax(50 ρ_ik)
+```
+
+- `C_i^local` 为候选归一化逆 Hessian 的 softmax 加权（特征值限制 0.05–10 px²，均值 1 px²）；
+- `δ_ik` 为候选相对选中位移的搜索帧差值，`r=0.1 m`；这是冻结 A2-X r=3 工件使用的算子，局部 Hessian 转到 EN，而候选散布保留在搜索帧；
+- 加 `σ0=0.05 m` 地板；方向精度在 GLS 内按中位平均精度归一化；
+- 结构重排确认的 tile 保留候选自身协方差，未被替换的 tile 使用上式；
+- A0 默认 `risk_model="mixture"`，A2-X 仅作为显式可选模式；`shadow_a2x` 同时记录 A0/A2-X 差异。
+
+六站冻结回放（30 个目视点）：A0 6.016 m → A2-X 5.056 m；18 点留出 4.551 m → 3.609 m；留出中位 258 mm → 183 mm；六站组件坐标与冻结工件逐位一致（最大差 1e-15 m 量级）。
 ## 4. 支撑
 
 连续支撑置信度：
 
 S(p) = Σ w_i exp(-||p-p_i||^2/(2(T/2)^2)) / Σ w_i
 
-- T=40.0 m（296）；34.8 m（141）；
-- sigma_support=T/2=20.0 m（296）；17.4 m（141）；
+- T=41.8 m（296）；34.8 m（141）；
+- sigma_support=T/2=20.9 m（296）；17.4 m（141）；
 - 输出 support_confidence；
 - 不设 C_min。
 
 硬支撑：
 
-field_supported = [h(p) <= T/2 且 d_t <= 2T]
+field_supported = [h(p) <= T/2 且 d_t <= D]
 
-h(p) 是到观测中心凸包的带符号距离（凸包外为正）。旧规则只有 d_t <= 2T，单侧
-支撑也能通过；现在凸包外的点必须在半个 tile 足迹内才算有支撑。
+D 是场支撑距离 min(30, max(10, 0.30 × 短边))。h(p) 是到观测中心凸包的带符号
+距离（凸包外为正）。旧规则只有 d_t <= 2T，单侧支撑也能通过；现在凸包外的点
+必须在半个 tile 足迹内，且最近观测在 D 内。
 
 支撑分级 support_class（逐点，交付 JSON 输出）：
 
@@ -139,15 +158,15 @@ h(p) 是到观测中心凸包的带符号距离（凸包外为正）。旧规则
 | interior | 凸包内 |
 | edge | 凸包外、但在 T/2 足迹内 |
 | extrapolated | 凸包外超过 T/2 足迹 |
-| unsupported | 最近观测超过 2T |
+| unsupported | 最近观测超过 D |
 
 坐标不确定度（逐点输出 position_sigma_m）：
 
-sigma(p) = hypot(r / sqrt(N_eff(p)), r * min(max(h(p),0)/(2T), 1))
+sigma(p) = hypot(r / sqrt(N_eff(p)), r * min(max(h(p),0)/D, 1))
 
 r 是该站拟合残差的中位模长，N_eff 是支撑核加权后的有效观测数。这是
 不确定度预算，不是标定过的置信区间：第一项随局部观测数下降，第二项随
-凸包外距离线性增长并在 2T 处饱和到 r。
+凸包外距离线性增长并在 D 处饱和到 r。
 
 候选唯一性（逐点输出 unambiguous_fraction，逐组件输出 candidate_unambiguous）：
 
@@ -176,9 +195,9 @@ r_i=d_i-d_c(p_w,i)
 
 | 参数 | 值 |
 |---|---:|
-| bin | 2T = 80.0 m（296）；69.6 m（141） |
+| bin | 2T = 83.6 m（296）；69.6 m（141） |
 | 局部半窗 | 同 bin |
-| 拟合 taper | 4T = 160.0 m（296）；139.2 m（141） |
+| 拟合 taper | 4T = 167.2 m（296）；139.2 m（141） |
 | 最小局部 tile | 4 |
 | 局部 ridge | 0.01 |
 | 局部权重 | cc |
@@ -200,48 +219,32 @@ conservative = source_valid AND field_supported AND target_valid
 
 ## 6. 正式文件
 
-当前（2% tile，无歧义/alias 门，2026-11-26 重跑）：
+当前生产回放工件（`photo-bridge/outputs/`，gitignored）：
 
-- `outputs/run296_domain_only/visible_to_thermal_mapping/visible_to_thermal_mapping_result.json`
-- `outputs/run296_domain_only/visualizations/296_full_arrays.png`
-- `outputs/run296_domain_only/visualizations/296_visible_vs_thermal.png`
-- 141 对照：`outputs/run277_domain_only/visible_to_thermal_mapping/visible_to_thermal_mapping_result.json`
-- 门控 2% 对照（历史）：`outputs/run296_current_2pct/`、`outputs/run277_tile2pct/`
+- `outputs/run296/visible_to_thermal_mapping/visible_to_thermal_mapping_result.json`
+- `outputs/run296/visible_world_model/world_model.json`
+- `outputs/a2x_integration/acceptance_summary.json`
+- `outputs/a2x_integration/quality_run296_a0_basic.json`
+- `outputs/a2x_integration/quality_run296_a0_extended.json`
+- `outputs/a2x_integration/quality_run296_a2x_basic.json`
 
-历史工件（1% tile / GLS / 标量场）：
+历史研究工件、可视化与实验目录已移除；生产工件不再包含 `edge_confidence`、`consistent`、`fb_error_m`、`reverse_cc` 等旧字段。
 
-- `outputs/run296/current_run_gls/visible_to_thermal_mapping/visible_to_thermal_mapping_result.json`
-- `outputs/run296/visualizations_final_v4/296-final-v4_full_arrays.png`
-- `outputs/run296/visualizations_final_v4/296-final-v4_visible_vs_thermal.png`
-- `outputs/run277/visible_to_thermal_mapping/visible_to_thermal_mapping_result.json`（141 的 1% 基线）
+## 6.1 生产质量报告
 
-- `outputs/run296/final/296_mapping_result.json`
-- `outputs/run296/final/296_panel_mapping.csv`
-- `outputs/run296/final/296_summary.json`
-- `outputs/run296/visualizations_final_v2/296-final-v2_full_arrays.png`
+`run_final_pipeline` 在 `summary.quality_diagnostics` 输出 `dsm_registration_quality/v2`，分 `matching`、`observation`、`solver`、`field`、`boundary`、`mapping`、`performance` 七段；`numerical`/`observations` 保留为兼容别名。
 
-历史工件仍含 `edge_confidence`、`consistent`、`fb_error_m`、`reverse_cc` 等旧字段；当前 GLS 工件不再输出这些字段。
+- `basic`（默认）：候选主/次峰与竞争/周期/搜索边界/结构状态、NN P50/P90、凸包与最大空洞、方向风险特征值、组件中心 Jacobian、边界修正量、覆盖与阵列拓扑；
+- `extended`：额外输出法方程条件数/特征值、白化设计奇异值、`d_eff=Σσ²/(σ²+ridge)`（固定权重与相似项条件下的 RBF 有效自由度，分母 2N）、条件噪声增益、加密 Jacobian 网格和 2×2 空间块留出；
+- `--quality-json` 可写独立 JSON；诊断只记录，不改变准入、覆盖或坐标；诊断异常写入 `quality_diagnostics.error`，不阻断映射。
 
-## 6.1 研究原型：全原始候选联合
-
-`registration_algorithms/research/` 包另有一条**未进入生产**的全原始候选联合路径（`research/candidate_field.py`）：
-
-- 保留每个 tile 的全部 ECC 候选；
-- tile 级 outlier 质量 \(m_i\) 与候选竞争 \(w_{ij}\) 分层；
-- 证据比 \(B_{ij}=N(s_{ij};f_i,V_{ij})/u_i(s_{ij})\)；
-- 精确 \(W_i,h_i\) M 步，不使用 Moment Matching；
-- \(\sigma_f\) 由有界 MAP-MLE 估计；
-- 可选 DSM profile 协方差；
-- 输出后验曲率、\(\Sigma_f\)、熵分解。
-
-完整推导、实验状态和限制见 [CANDIDATE_FIELD_EM.md](CANDIDATE_FIELD_EM.md)。`registration_algorithms/research/` 不被生产入口导入，生产只通过 `register(..., apply_domain=False)` 和可选 `covariance_fn` 暴露原始观测接口。当前精确 M 步和 DSM 协方差在 296 上的 panel 差异仍大于 Moment 诊断，未完成生产标定。
+GLS 矩阵构造、方向精度、线性求解和数值诊断统一在 `registration_algorithms/gls.py`；生产场拟合与审计共用同一算子。
 
 ## 7. 已知限制
 
 1. 边界残差仍是核心场样本内残差，尚未做 grouped cross-fit；
 2. 顶部/底部修正后仍有残余；
 3. 边界局部模型仍是 6 系数、最少 4 观测、ridge 0.01，可辨识性偏弱；
-4. 全原始候选联合仍是研究原型：精确 M 步、DSM 协方差和 \(\sigma_f\) MAP-MLE 均未完成生产标定；
-5. 边界/外推区域的小后验方差可能主要来自先验，必须与 support 诊断一起解释；
-6. `period_m` 现在按需计算：唯一候选模式不跑额外自相关 FFT，记录为 `None`；只有弱模式且候选间距足够时才计算。
-7. 歧义 / alias 筛选已移除（2026-11-26）：coherent alias 不再有显式保护，只靠位移域与鲁棒场拟合；`ambiguous`/`alias_conflict` 仅作诊断。
+4. 边界/外推区域的小后验方差可能主要来自先验，必须与 support 诊断一起解释；
+5. `period_m` 按需计算：唯一候选模式不跑额外自相关 FFT，记录为 `None`；只有弱模式且候选间距足够时才计算。
+6. 歧义 / alias 筛选已移除（2026-11-26）：coherent alias 不再有显式保护，只靠位移域与鲁棒场拟合；`ambiguous`/`alias_conflict` 仅作诊断。

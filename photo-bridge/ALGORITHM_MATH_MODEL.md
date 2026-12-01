@@ -1,6 +1,6 @@
 # 可见光—热像 DSM 平面配准数学模型
 
-实现与运行参数见 [CURRENT_ALGORITHM.md](CURRENT_ALGORITHM.md)。本文档描述生产模型；全原始候选联合实验模型见 [CANDIDATE_FIELD_EM.md](CANDIDATE_FIELD_EM.md)。
+实现与运行参数见 [CURRENT_ALGORITHM.md](CURRENT_ALGORITHM.md)。本文档描述生产模型。
 
 ## 1. 目标与范围
 
@@ -890,7 +890,7 @@ payload 只按：
 |---|---:|
 | 公共网格 \(r\) | 0.1 m |
 | 请求 tile 上限 | 40 m |
-| tile 面积目标 | 图像 2%（受 40 m 上限约束时取上限） |
+| tile 面积目标 | 图像 2%（可选 `tile_m` 作为上限，默认不设） |
 | prior 半径 | 2 m |
 | 旧歧义 margin（诊断） | 0.02 |
 | 候选 mode 质量下限 | 0.73（仅诊断） |
@@ -948,4 +948,4 @@ payload 只按：
 
 在缺少独立锚点时，模型输出应被视为相对配准候选，而不是绝对几何真值。
 
-边界单侧支撑与边界外推问题见 [BOUNDARY_EXTRAPOLATION.md](BOUNDARY_EXTRAPOLATION.md)。
+边界单侧支撑与边界外推问题见 [CURRENT_ALGORITHM.md](CURRENT_ALGORITHM.md) 第 5 节。

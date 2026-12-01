@@ -34,8 +34,33 @@ def _pipeline_module():
 
 def _planimetric_result():
     """Minimal PlanimetricResult-like object for provenance injection."""
+    accepted = ({"east": 0.0, "north": 0.0, "dx_m": 0.0, "dy_m": 0.0,
+                 "cc": 0.9, "ambiguous": False, "alias_conflict": False,
+                 "search_boundary": False, "period_m": None,
+                 "sigma_e": 0.05, "sigma_n": 0.05, "sigma_en": 0.0},
+                {"east": 20.0, "north": 20.0, "dx_m": 0.0, "dy_m": 0.0,
+                 "cc": 0.9, "ambiguous": False, "alias_conflict": False,
+                 "search_boundary": False, "period_m": None,
+                 "sigma_e": 0.05, "sigma_n": 0.05, "sigma_en": 0.0})
     return SimpleNamespace(
-        field=SimpleNamespace(kernel_length_m=80.0, ridge=0.1),
+        field=SimpleNamespace(
+            kernel_length_m=80.0, ridge=0.1, tile_m=40.0,
+            matrix=np.eye(2), displacement_gradient=np.zeros((2, 2)),
+            centers=np.array([[0.0, 0.0], [20.0, 20.0]]),
+            east=np.array([0.0, 20.0]), north=np.array([0.0, 20.0]),
+            tiles=[], hull=None,
+            evaluate=lambda east, north: (np.zeros(len(east)),) * 4,
+            support_metrics=lambda east, north: {
+                "effective_count": np.ones(len(east)),
+                "lambda_min": np.ones(len(east)),
+                "lambda_max": np.ones(len(east)),
+                "nearest_m": np.zeros(len(east))},
+            support_confidence=lambda east, north: np.zeros(len(east)),
+            tree=SimpleNamespace(query=lambda points, k=1: (
+                np.zeros((len(points), k)), np.zeros((len(points), k), int))),
+            jacobian=lambda east, north: {"det": np.ones(len(east)),
+                                           "sigma_min": np.ones(len(east)),
+                                           "sigma_max": np.ones(len(east))}),
         tiling=TilingPlan(
             tile_m=40.0, step_m=20.0, tile_px=400, step_px=200,
             overlap_width_m=202.0, overlap_height_m=299.1,
@@ -46,6 +71,10 @@ def _planimetric_result():
         attempts=({"attempt": 1, "tile_m": 40.0, "step_m": 20.0},
                   {"attempt": 2, "tile_m": 20.0, "step_m": 10.0}),
         structure=None,
+        records=accepted, accepted=accepted,
+        numeric_qa={},
+        shadow_field=None,
+        risk_model="mixture", timings={},
     )
 
 
@@ -211,3 +240,9 @@ def test_production_coverage_uses_thermal_dsm_on_its_native_grid(monkeypatch, tm
     assert result.summary["panel_points_corrected_valid"] == 1
     assert payload["summary"]["panel_ids_excluded_original_nodata"] == 2
     assert "valid thermal DSM elevation" in payload["summary"]["mapping_policy"]
+    quality = payload["summary"]["quality_diagnostics"]
+    assert quality["observations"]["fit_residual_m"]["median"] == pytest.approx(2.0)
+    assert quality["mapping"]["centers_sampled"] == 3
+    assert quality["mapping"]["thermal_dsm_corrected_centers_valid"] == 1
+    assert quality["mapping"]["thermal_ortho"]["centers_valid"] == 2
+    assert quality["mapping"]["jacobian"]["final_non_positive"] == 0

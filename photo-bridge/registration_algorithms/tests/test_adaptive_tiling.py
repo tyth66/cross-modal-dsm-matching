@@ -67,6 +67,16 @@ def test_adaptive_tiling_has_pixel_floor():
         adaptive_tiling(0.0, 1.0, 0.1, 40.0, 20.0)
 
 
+def test_adaptive_tiling_without_requested_cap_uses_full_two_percent():
+    """run296: 2% of 365.3 x 238.9 m is 41.8 m; no cap keeps it."""
+    plan = adaptive_tiling(365.3, 238.9, 0.1, None, None)
+    assert plan.tile_m == pytest.approx(41.8, abs=0.1)
+    assert plan.tile_m * plan.tile_m / (365.3 * 238.9) == pytest.approx(
+        TARGET_TILE_AREA_RATIO, abs=0.0002)
+    assert plan.tile_px % 2 == 0
+    assert plan.step_px == plan.tile_px // 2
+
+
 def test_estimate_planimetric_rejects_non_positive_scale_parameters(tmp_path):
     """F10: validation runs before any DSM work and names the bad parameter."""
     base = dict(visible_dsm=tmp_path / "visible.tif",
@@ -81,4 +91,3 @@ def test_estimate_planimetric_rejects_non_positive_scale_parameters(tmp_path):
     with pytest.raises(ValueError, match="resolution_m"):
         estimate_planimetric(PlanimetricInputs(**base,
                                                resolution_m=float("nan")))
-

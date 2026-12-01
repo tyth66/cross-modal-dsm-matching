@@ -199,15 +199,13 @@ def masked_ecc_candidates(visible: np.ndarray, thermal: np.ndarray,
                           max_shift_px: int | None = None,
                           prior: tuple[float, float] | None = None,
                           radius_px: float | None = None,
-                          covariance_fn=None,
                           surface=None, peaks=None) -> list[dict]:
     """Return the strongest masked-ECC translation peaks.
 
     Each dict carries subpixel sx/sy in pixels, cc, and integer peak indices.
-    ``covariance_fn`` is an optional research callback; production leaves it
-    None and uses the normalized inverse-Hessian covariance.  ``surface`` is
-    an optional precomputed ``(shifts, ecc)`` pair so forward and global
-    candidate selection reuse one correlation surface.
+    The covariance is the normalized inverse-Hessian of the correlation
+    surface.  ``surface`` is an optional precomputed ``(shifts, ecc)`` pair
+    so forward and global candidate selection reuse one correlation surface.
     """
     if surface is None:
         shifts, ecc, _ = masked_ecc_surface(visible, thermal, joint, max_shift_px)
@@ -236,13 +234,6 @@ def masked_ecc_candidates(visible: np.ndarray, thermal: np.ndarray,
             "sx_int": int(sx), "sy_int": int(sy),
             "covariance_px": _peak_covariance(ecc, iy, ix).tolist(),
         }
-        if covariance_fn is not None:
-            statistics = covariance_fn(
-                visible, thermal, joint, candidate["sx"], candidate["sy"],
-                ecc, iy, ix)
-            covariance = statistics.pop("covariance_px")
-            candidate["covariance_px"] = covariance.tolist()
-            candidate.update(statistics)
         chosen.append(candidate)
         if len(chosen) >= top_k:
             break

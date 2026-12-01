@@ -4,10 +4,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
+from time import perf_counter
 
 import numpy as np
 
-from ..dsm_registration import load_grid, pixel_covariance_to_world, register
+from ..dsm_registration import (load_grid, observation_covariance,
+                                pixel_covariance_to_world, register)
 from ..masked_ecc import SIGMA0_M
 from ..ortho_structure import QUALIFIED, OrthoStructureReranker
 from ..residual_model import fit_regularized_field
@@ -29,6 +31,8 @@ TARGET_TILE_AREA_RATIO = 0.02
 TARGET_FIELD_MAX_DISTANCE_SHORT_RATIO = 0.30
 MIN_FIELD_MAX_DISTANCE_M = 10.0
 MAX_FIELD_MAX_DISTANCE_M = 30.0
+A2X_RISK_MODEL = "a2x-r3"
+A2X_RISK_RADIUS_M = 3.0
 
 
 @dataclass(frozen=True)
@@ -37,8 +41,8 @@ class PlanimetricInputs:
     thermal_dsm: Path
     visible_world: Mapping[str, Any]
     resolution_m: float = 0.1
-    tile_m: float = 40.0
-    step_m: float = 20.0
+    tile_m: float | None = None
+    step_m: float | None = None
     prior_radius_m: float = 2.0
     field_max_distance_m: float = 30.0
     warp_threads: int = 8
@@ -47,13 +51,18 @@ class PlanimetricInputs:
     regularized_ridge: float = 0.1
     visible_ortho: Path | None = None
     thermal_ortho: Path | None = None
-    # Native-ortho re-selection improves the core field (12-point absolute
-    # error 2.079 -> 1.955 m) but changes the tile residuals the boundary
-    # model is fitted from; two boundary samples regress (delivered sum 2.187).
-    # Enabled when both orthos are supplied: it improves the core field
-    # (12-point absolute error 2.079 -> 1.955 m) and the boundary fit skips
-    # bins it cannot explain once re-selected tiles are present.
+    # Native-ortho re-selection is enabled by default when both orthos are
+    # supplied: the six-station A/B shows a clear gain on both the tuning and
+    # the holdout references.  It remains a ranking heuristic, not an
+    # independent identity channel (candidate pools without the true peak
+    # still pass).
     structure_rerank: bool = True
+    # Observation covariance entering the GLS field: "mixture" is the
+    # top-5 candidate scatter (between-mode ambiguity); "local" is the
+    # selected peak's normalized inverse-Hessian covariance (within-mode).
+    risk_model: str = "mixture"
+    shadow_a2x: bool = False
+    spectral_qa: bool = False
 
 
 PLANIMETRIC_SCALE_PARAMETERS = ("resolution_m", "tile_m", "step_m",
@@ -68,8 +77,18 @@ def validate_planimetric_inputs(inputs: PlanimetricInputs) -> None:
     """
     for name in PLANIMETRIC_SCALE_PARAMETERS:
         value = getattr(inputs, name)
+        if value is None and name in ("tile_m", "step_m"):
+            continue
         if not value > 0:
             raise ValueError("%s must be positive" % name)
+    if inputs.risk_model not in ("mixture", A2X_RISK_MODEL):
+        raise ValueError(f"unsupported risk_model {inputs.risk_model!r}")
+    if inputs.shadow_a2x and inputs.risk_model != "mixture":
+        raise ValueError("shadow_a2x requires the A0 mixture risk model")
+    if (inputs.shadow_a2x or inputs.risk_model == A2X_RISK_MODEL) and (
+        inputs.prior_radius_m != 2.0
+    ):
+        raise ValueError("A2-X requires the 2 m decision radius and standard structure reranking")
 
 
 @dataclass(frozen=True)
@@ -80,8 +99,8 @@ class TilingPlan:
     step_px: int
     overlap_width_m: float
     overlap_height_m: float
-    requested_tile_m: float
-    requested_step_m: float
+    requested_tile_m: float | None
+    requested_step_m: float | None
 
 
 @dataclass(frozen=True)
@@ -141,6 +160,10 @@ class PlanimetricResult:
     field_support: FieldSupportPlan
     attempts: tuple[dict, ...]
     structure: dict | None = None
+    numeric_qa: dict | None = None
+    shadow_field: PlanimetricField | None = None
+    risk_model: str = "mixture"
+    timings: dict | None = None
 
 
 def adaptive_field_support(overlap_width_m: float,
@@ -168,24 +191,33 @@ def adaptive_field_support(overlap_width_m: float,
 
 
 def adaptive_tiling(overlap_width_m: float, overlap_height_m: float,
-                    resolution_m: float, requested_tile_m: float,
-                    requested_step_m: float) -> TilingPlan:
+                    resolution_m: float, requested_tile_m: float | None,
+                    requested_step_m: float | None) -> TilingPlan:
     """Choose a tile whose area is 2% of the DSM overlap, at 50% overlap.
 
-    The requested tile remains an upper bound.  The pixel count is rounded to
-    an even number so the 50% step is exact after quantization.
+    ``requested_tile_m`` is an optional upper bound; ``None`` uses the 2%
+    target directly, so a large station is not truncated by a fixed cap.  The
+    pixel count is rounded to an even number so the 50% step is exact after
+    quantization.
     """
     if overlap_width_m <= 0 or overlap_height_m <= 0:
         raise ValueError("empty DSM overlap extent")
-    if resolution_m <= 0 or requested_tile_m <= 0 or requested_step_m <= 0:
-        raise ValueError("resolution, tile and step must be positive")
-    requested_px = max(MINIMUM_TILE_PIXELS,
-                       int(round(requested_tile_m / resolution_m)))
+    if not resolution_m > 0:
+        raise ValueError("resolution must be positive")
+    if requested_tile_m is not None and not requested_tile_m > 0:
+        raise ValueError("requested tile must be positive")
+    if requested_step_m is not None and not requested_step_m > 0:
+        raise ValueError("requested step must be positive")
     target_px = np.sqrt(TARGET_TILE_AREA_RATIO * overlap_width_m
                         * overlap_height_m) / resolution_m
     target_px = max(MINIMUM_TILE_PIXELS,
                     int(round(target_px / 2.0)) * 2)
-    tile_px = min(requested_px, target_px)
+    if requested_tile_m is None:
+        tile_px = target_px
+    else:
+        requested_px = max(MINIMUM_TILE_PIXELS,
+                           int(round(requested_tile_m / resolution_m)))
+        tile_px = min(requested_px, target_px)
     step_px = max(1, tile_px // 2)
     tile_m = tile_px * resolution_m
     step_m = step_px * resolution_m
@@ -196,21 +228,27 @@ def adaptive_tiling(overlap_width_m: float, overlap_height_m: float,
         step_px=step_px,
         overlap_width_m=float(overlap_width_m),
         overlap_height_m=float(overlap_height_m),
-        requested_tile_m=float(requested_tile_m),
-        requested_step_m=float(requested_step_m),
+            requested_tile_m=(None if requested_tile_m is None
+                              else float(requested_tile_m)),
+            requested_step_m=(None if requested_step_m is None
+                              else float(requested_step_m)),
     )
 
 
 
 def estimate_planimetric(inputs: PlanimetricInputs) -> PlanimetricResult:
     validate_planimetric_inputs(inputs)
+    use_a2x = inputs.risk_model == A2X_RISK_MODEL
+    collect_a2x = use_a2x or inputs.shadow_a2x
     resolution = inputs.resolution_m
+    started = perf_counter()
     prepared = prepare_planimetric_inputs(
         inputs.visible_dsm, inputs.thermal_dsm,
         resolution_m=resolution, tile_m=inputs.tile_m,
         step_m=inputs.step_m,
         field_max_distance_m=inputs.field_max_distance_m,
         warp_threads=inputs.warp_threads)
+    prepared_seconds = perf_counter() - started
     joint = prepared.joint
     transform = prepared.transform
     plan = prepared.tiling
@@ -223,6 +261,7 @@ def estimate_planimetric(inputs: PlanimetricInputs) -> PlanimetricResult:
     attempts: list[dict] = []
     best = None
     tile_m, step_m = plan.tile_m, plan.step_m
+    matching_started = perf_counter()
     for attempt in range(1, maximum_attempts + 1):
         records, displacement = register(
             visible_values, thermal_values, joint, transform, resolution,
@@ -231,7 +270,13 @@ def estimate_planimetric(inputs: PlanimetricInputs) -> PlanimetricResult:
             include_boundary=True,
             structure_candidates=bool(inputs.structure_rerank
                                        and inputs.visible_ortho
-                                       and inputs.thermal_ortho))
+                                       and inputs.thermal_ortho),
+            # A2-X keeps the 2 m decision disk.  The 3 m pool is used only
+            # for the observation precision, exactly as in the frozen A2-X
+            # r=3 experiment.
+            risk_model="selected" if use_a2x else inputs.risk_model,
+            risk_radius_m=A2X_RISK_RADIUS_M if use_a2x else None,
+            collect_risk_radius_m=A2X_RISK_RADIUS_M if collect_a2x else None)
         # Ambiguity/alias are recorded per tile as diagnostics only; the
         # displacement-domain filter inside register is the only admission gate.
         accepted_raw = list(records)
@@ -264,17 +309,41 @@ def estimate_planimetric(inputs: PlanimetricInputs) -> PlanimetricResult:
             "attempts={}".format(
                 overlap_width_m, overlap_height_m, plan.tile_m, tile_m, attempts))
     accepted_raw, records, tile_m, step_m, domain = best
+    matching_seconds = perf_counter() - matching_started
     accepted = list(accepted_raw)
+    structure_started = perf_counter()
     structure = rescore_structure(accepted, inputs, domain)
+    structure_seconds = perf_counter() - structure_started
     outliers = len(records) - len(accepted)
     if not accepted:
         raise ValueError("no usable DSM tiles produced a finite registration")
-    field = fit_regularized_field(
-        accepted, tile_m=tile_m,
+    # Shadow mode keeps A0 as the delivered field and fits A2-X beside it.
+    # The formal A2-X mode already carries the selected covariance from
+    # register() and therefore fits accepted rows directly.
+    a2x_rows = (a2x_observations(accepted, resolution)
+                if inputs.shadow_a2x else None)
+    fit_options = dict(tile_m=tile_m,
         max_distance_m=field_support.max_distance_m,
         kernel_length_m=inputs.regularized_kernel_m,
         ridge=inputs.regularized_ridge)
+    numeric_qa = {}
+    fit_started = perf_counter()
+    field = fit_regularized_field(
+        accepted, **fit_options,
+        diagnostics=numeric_qa, spectral_diagnostics=inputs.spectral_qa)
+    shadow_field = fit_regularized_field(a2x_rows, **fit_options) if inputs.shadow_a2x else None
+    fit_seconds = perf_counter() - fit_started
+    numeric_qa.update({
+        "tile_m": float(tile_m), "step_m": float(step_m),
+        "tile_px": int(round(tile_m / resolution)),
+        "step_px": int(round(step_m / resolution)),
+        "kernel_length_m": float(field.kernel_length_m),
+        "ridge": float(field.ridge),
+        "field_max_distance_m": float(field_support.max_distance_m),
+    })
+    components_started = perf_counter()
     components = component_shifts(inputs.visible_world["panels"], field)
+    components_seconds = perf_counter() - components_started
     return PlanimetricResult(
         field=field, records=tuple(records), accepted=tuple(accepted),
         components=tuple(components), outliers=outliers,
@@ -289,7 +358,42 @@ def estimate_planimetric(inputs: PlanimetricInputs) -> PlanimetricResult:
             overlap_height_m=overlap_height_m,
             requested_tile_m=plan.requested_tile_m,
             requested_step_m=plan.requested_step_m),
-        attempts=tuple(attempts), structure=structure)
+        attempts=tuple(attempts), structure=structure, numeric_qa=numeric_qa,
+        shadow_field=shadow_field,
+        risk_model=inputs.risk_model,
+        timings={"prepare_s": prepared_seconds,
+                 "matching_s": matching_seconds,
+                 "structure_s": structure_seconds,
+                 "field_fit_s": fit_seconds,
+                 "components_s": components_seconds,
+                 "total_s": perf_counter() - started})
+
+
+def a2x_observations(records, resolution_m: float):
+    """Reweight A0 rows with the frozen A2-X selected-covariance rule.
+
+    Structure-confirmed rows already carry the candidate-local covariance set
+    by rescore_structure; the frozen A2-X r=3 experiment kept that value and
+    only replaced the covariance of rows that were not structurally promoted.
+    """
+    output = []
+    for row in records:
+        if row.get("structure_status") == QUALIFIED:
+            output.append(dict(row))
+            continue
+        if not row.get("risk_candidates"):
+            output.append(dict(row))
+            continue
+        candidates = [dict(sx=peak["dx_m"] / resolution_m,
+                           sy=-peak["dy_m"] / resolution_m,
+                           cc=peak["rho"], covariance_px=peak["covariance_px"])
+                      for peak in row["risk_candidates"]]
+        covariance = observation_covariance(candidates, resolution_m, "selected",
+                                             selected=(row["dx_m"], row["dy_m"]))
+        output.append(dict(row, sigma_e=float(np.sqrt(covariance[0, 0])),
+                           sigma_n=float(np.sqrt(covariance[1, 1])),
+                           sigma_en=float(covariance[0, 1])))
+    return output
 
 
 def _inside_domain(domain, east, north) -> bool:
@@ -338,8 +442,8 @@ def rescore_structure(records, inputs: PlanimetricInputs, domain) -> dict | None
                     status = "outside_domain"
                 else:
                     candidate = candidates[verdict["index"]]
-                    covariance = _candidate_covariance(candidate,
-                                                       inputs.resolution_m)
+                    covariance = _candidate_covariance(
+                        candidate, inputs.resolution_m)
                     record["sigma_e"] = float(np.sqrt(max(covariance[0, 0], 0.0)))
                     record["sigma_n"] = float(np.sqrt(max(covariance[1, 1], 0.0)))
                     record["sigma_en"] = float(covariance[0, 1])
@@ -349,6 +453,11 @@ def rescore_structure(records, inputs: PlanimetricInputs, domain) -> dict | None
                     record["dy_m"] = verdict["north"]
                     counts["qualified"] += 1
             record["structure_status"] = status
+            record["structure_scores"] = verdict.get("scores")
+            record["structure_score"] = verdict.get("score")
+            record["structure_margin"] = verdict.get("margin")
+            record["structure_mass"] = verdict.get("mass")
+            record["structure_diversity"] = verdict.get("diversity")
             counts["scored"] += 1
             counts["status"][status] = counts["status"].get(status, 0) + 1
     finally:
