@@ -7,7 +7,7 @@ from .final_pipeline import (
 )
 from .mapping import (
     MappingComputation, MappingInputs, compute_mapping, mapping_result_payload,
-    nested_panel_points,
+    nested_panel_points, write_mapping_result,
 )
 from .planimetric import (
     FieldSupportPlan, PlanimetricInputs, PlanimetricResult, TilingPlan,
@@ -30,6 +30,7 @@ __all__ = [
     "estimate_planimetric",
     "mapping_result_payload",
     "nested_panel_points",
+    "write_mapping_result",
     "run_final_pipeline",
     "run_quality_report",
     "write_csv",

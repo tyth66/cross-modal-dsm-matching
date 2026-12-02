@@ -57,6 +57,10 @@ Both CLIs cap the GDAL block cache at 128 MB (`GDAL_CACHEMAX`, override via the
 same environment variable) and run structure rerank on `--planimetric-workers`
 threads; the delivered JSON is bit-identical to the serial path.
 
+The summary grid is capped at ~120k samples (`--grid-step` is a floor; the
+effective value is reported as `grid_step_px`), which only changes the summary
+statistics, not panel coordinates. The payload is streamed panel by panel.
+
 ```bash
 python3 tools/run_3d_residual_mapping_pipeline.py --result-dir <run> \
   --visible-dsm ... --thermal-dsm ... --visible-ortho ... --thermal-ortho ...

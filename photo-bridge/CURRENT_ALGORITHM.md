@@ -4,6 +4,8 @@
 
 测试：147 passed（生产测试）
 
+2026-12-02 变更（性能）：摘要网格改为目标点数上限（`GRID_SUMMARY_MAX_POINTS=120000`，`--grid-step` 作为下限，实际步长由 `grid_step_px` 报告）；交付 JSON 改为增量流式写出。run296 端到端 23.9 s / 2.92 GB → 13.5 s / 1.58 GB。
+
 2026-12-02 变更（性能）：CLI 进程内 `GDAL_CACHEMAX=128`（可通过同名环境变量覆盖），六站峰值内存下降约 12%–42%；结构重排按 `ecc_workers` 并行（每线程独立正射句柄），run296 重排耗时 6.9 s → 1.9 s。六站交付 JSON 与改前逐位一致（仅 `summary.outputs` 路径不同）。
 
 2026-12-02 变更：诊断与主链路物理拆分——`run_final_pipeline` 不再调用质量诊断；诊断改由独立入口 `tools/run_dsm_quality_report.py`（复用同一输入重算 planimetric + mapping 后只写报告），交付 JSON 不再包含任何 `quality_report` 字段。
@@ -244,6 +246,8 @@ conservative = source_valid AND field_supported AND target_valid
 （热像像素坐标），不做旋转或缩放；四角各自保留覆盖与支撑判定。
 
 生产覆盖来自热像 DSM 的原生网格。原始五点中至少一点有有效高程时，组件纳入映射结果。修正后覆盖和场支持用于诊断，输出仍采用热像正射像素坐标。
+
+摘要网格（`summary.grid_*`）按 `GRID_SUMMARY_MAX_POINTS=120000` 控制采样点数：`--grid-step` 是下限，实际步长写入 `grid_step_px`；它只影响汇总统计，不影响面板坐标。交付 JSON 由 `write_mapping_result` 逐面板写出，避免整份 payload 与序列化字符串同时驻留。
 
 ## 6. 正式文件
 

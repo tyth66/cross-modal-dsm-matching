@@ -13,7 +13,7 @@ from typing import Any, Mapping
 from time import perf_counter
 
 from .artifacts import write_json
-from .mapping import MappingInputs, compute_mapping, mapping_result_payload
+from .mapping import MappingInputs, compute_mapping, write_mapping_result
 from .planimetric import PlanimetricInputs, estimate_planimetric
 from .quality import build_quality_report
 
@@ -120,8 +120,7 @@ def run_final_pipeline(inputs: FinalPipelineInputs) -> FinalPipelineResult:
     computation.summary["planimetric"] = planimetric_provenance(planimetric)
     computation.summary["outputs"] = [str(inputs.output_json)]
     computation.summary["residual_model"] = "in_memory"
-    write_json(inputs.output_json, mapping_result_payload(computation),
-               compact=True)
+    write_mapping_result(computation, inputs.output_json)
     return FinalPipelineResult(
         final_json=inputs.output_json,
         summary=dict(computation.summary),

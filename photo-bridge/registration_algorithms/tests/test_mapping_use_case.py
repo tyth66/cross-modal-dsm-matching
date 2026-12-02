@@ -40,3 +40,22 @@ def test_mapping_result_payload_excludes_all_original_nodata_panels():
     assert [panel["panel_id"] for panel in payload["panels"]] == ["p0"]
     assert payload["summary"]["panel_ids_excluded_original_nodata"] == 1
     assert "all nodata are excluded" in payload["summary"]["mapping_policy"]
+
+def test_streaming_writer_matches_in_memory_payload(tmp_path):
+    import json
+
+    from registration_algorithms.application import write_mapping_result
+
+    rows = []
+    for panel_id in ("p0", "p1", "p2"):
+        rows.extend(_point(panel_id, name, 1 if panel_id != "p2" else 0)
+                    for name in ("center", "corner_0", "corner_1",
+                                 "corner_2", "corner_3"))
+    computation = MappingComputation(
+        panel_rows=tuple(rows), grid={}, summary={"method": "test"},
+        thermal_resolution=1.0)
+    payload = mapping_result_payload(computation)
+    output = tmp_path / "payload.json"
+    write_mapping_result(computation, output)
+    expected = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    assert output.read_text(encoding="utf-8") == expected

@@ -6,6 +6,7 @@ The mapping is positions-only: no vertical surface model participates.
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -153,7 +154,7 @@ def compute_mapping(inputs: MappingInputs) -> MappingComputation:
         "visible_ortho": str(inputs.visible_ortho),
         "thermal_ortho": str(inputs.thermal_ortho),
         "residual_model": str(inputs.residual_model_path),
-        "grid_step_px": inputs.grid_step,
+        "grid_step_px": int(grid.get("step_px", inputs.grid_step)),
         "grid_points": int(grid_size),
         "panel_points": len(panel_rows),
         "panels_total": len(inputs.visible_world["panels"]),
@@ -216,53 +217,112 @@ DSM_MAPPING_POLICY = (
     "positions are all nodata are excluded from the delivered payload")
 
 
-def nested_panel_points(panel_rows) -> list[dict]:
-    """Group point rows into one center/corners object per panel."""
-    entries = {}
-    order = []
+def panel_point_groups(panel_rows):
+    """Yield ``(panel_id, center, corners)`` per panel.
+
+    Rows are contiguous per panel because ``panel_points`` builds them that
+    way; the generator never copies the whole panel set at once.
+    """
+    current = None
+    center = None
+    corners = {}
     for row in panel_rows:
         panel_id = row["panel_id"]
-        entry = entries.get(panel_id)
-        if entry is None:
-            entry = {"panel_id": panel_id, "center": None, "corners": {}}
-            entries[panel_id] = entry
-            order.append(panel_id)
+        if panel_id != current:
+            if current is not None:
+                yield current, center, corners
+            current = panel_id
+            center = None
+            corners = {}
         point = {key: value for key, value in row.items()
                  if key not in ("panel_id", "point")}
-        point_name = row["point"]
-        if point_name == "center":
-            entry["center"] = point
+        if row["point"] == "center":
+            center = point
         else:
-            entry["corners"][point_name] = point
-    result = []
-    for panel_id in order:
-        entry = entries[panel_id]
-        corner_names = sorted(entry["corners"], key=lambda name: int(name.split("_")[-1]))
-        result.append({"panel_id": panel_id, "center": entry["center"],
-                       "corners": [entry["corners"][name] for name in corner_names]})
-    return result
+            corners[row["point"]] = point
+    if current is not None:
+        yield current, center, corners
 
 
-def mapping_result_payload(computation: MappingComputation,
-                           schema: str = "visible_to_thermal_mapping_result/v3") -> dict:
-    panels = nested_panel_points(computation.panel_rows)
-    # Policy: components whose five original (uncorrected) thermal positions
-    # are all nodata do not participate in the mapping.  They are dropped from
-    # the delivered payload entirely; input-side counts stay in the summary so
-    # the exclusion remains auditable downstream.
-    included = [panel for panel in panels
-                if panel["center"] is not None and panel["center"].get("valid", 0) == 1]
-    excluded = len(panels) - len(included)
-    # Stage provenance assembled by the caller (e.g. the planimetric block from
-    # run_final_pipeline) passes through untouched; only payload-level counts
-    # and the mapping policy are added here.
+def mapping_panels(panel_rows):
+    """Yield the delivered panel objects (center-valid panels only)."""
+    for panel_id, center, corners in panel_point_groups(panel_rows):
+        if center is None or center.get("valid", 0) != 1:
+            continue
+        names = sorted(corners, key=lambda name: int(name.split("_")[-1]))
+        yield {"panel_id": panel_id, "center": center,
+               "corners": [corners[name] for name in names]}
+
+
+def nested_panel_points(panel_rows) -> list[dict]:
+    """Group point rows into one center/corners object per panel."""
+    return [{"panel_id": panel_id, "center": center,
+             "corners": [corners[name] for name in
+                         sorted(corners, key=lambda name: int(name.split("_")[-1]))]}
+            for panel_id, center, corners in panel_point_groups(panel_rows)]
+
+
+def mapping_result_header(computation: MappingComputation,
+                          schema: str = "visible_to_thermal_mapping_result/v3") -> dict:
+    """Payload fields that precede ``panels``.
+
+    Components whose five original thermal positions are all nodata are
+    dropped from the delivered payload; the excluded count stays in the
+    summary so the exclusion remains auditable downstream.
+    """
+    total = 0
+    included = 0
+    current = None
+    center_valid = False
+    for row in computation.panel_rows:
+        panel_id = row["panel_id"]
+        if panel_id != current:
+            if current is not None:
+                total += 1
+                included += int(center_valid)
+            current = panel_id
+            center_valid = False
+        if row["point"] == "center":
+            center_valid = bool(row.get("valid", 0) == 1)
+    if current is not None:
+        total += 1
+        included += int(center_valid)
     summary = dict(computation.summary)
-    summary["panel_ids_excluded_original_nodata"] = excluded
+    summary["panel_ids_excluded_original_nodata"] = total - included
     summary.setdefault("mapping_policy", MAPPING_POLICY)
     return {
         "schema": schema,
         "method": computation.summary["method"],
         "summary": summary,
-        "panel_count": len(included),
-        "panels": included,
+        "panel_count": included,
     }
+
+
+def mapping_result_payload(computation: MappingComputation,
+                           schema: str = "visible_to_thermal_mapping_result/v3") -> dict:
+    header = mapping_result_header(computation, schema)
+    return {**header, "panels": list(mapping_panels(computation.panel_rows))}
+
+
+def write_mapping_result(computation: MappingComputation, output_json: Path,
+                         schema: str = "visible_to_thermal_mapping_result/v3") -> Path:
+    """Write the payload incrementally so panels never all live in memory twice."""
+    output_json = Path(output_json)
+    output_json.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output_json.with_suffix(output_json.suffix + ".tmp")
+    header = mapping_result_header(computation, schema)
+    encoded = json.dumps(header, ensure_ascii=False, separators=(",", ":"),
+                         allow_nan=True)
+    with temporary.open("w", encoding="utf-8") as handle:
+        handle.write(encoded[:-1])
+        handle.write(',"panels":[')
+        first = True
+        for panel in mapping_panels(computation.panel_rows):
+            if not first:
+                handle.write(",")
+            handle.write(json.dumps(panel, ensure_ascii=False,
+                                    separators=(",", ":"), allow_nan=True))
+            first = False
+        handle.write("]}")
+    temporary.replace(output_json)
+    return output_json

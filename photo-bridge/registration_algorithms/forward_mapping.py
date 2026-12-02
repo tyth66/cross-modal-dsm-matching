@@ -7,6 +7,8 @@ because it never influenced the thermal pixel position.
 """
 from __future__ import annotations
 
+import math
+
 import cv2
 import numpy as np
 
@@ -246,11 +248,27 @@ def _panels_covered(panels, sample):
     return (sample(east, north) > 0).reshape(-1, 5).any(axis=1)
 
 
+GRID_SUMMARY_MAX_POINTS = 120_000
+
+
+def _summary_step(width: int, height: int, step: int) -> int:
+    """Coarsen the summary grid until it reaches the target point count.
+
+    The summary statistics are station-level fractions and percentiles, not a
+    diagnostic image, so they do not need the full grid.  ``step`` stays a
+    floor; the effective value is reported back as ``grid_step_px``.
+    """
+    needed = int(math.ceil(math.sqrt(float(width) * float(height)
+                                    / GRID_SUMMARY_MAX_POINTS)))
+    return max(int(step), needed)
+
+
 def _grid_summary(visible_world: dict, field: PlanimetricField,
                   visible_transform, visible_width: int, visible_height: int,
                   sample, step: int,
                   field_max_distance: float | None,
                   boundary, field_chunk_workers: int) -> dict:
+    step = _summary_step(visible_width, visible_height, step)
     grid_height = visible_height // step
     grid_width = visible_width // step
     if grid_height == 0 or grid_width == 0:
@@ -306,7 +324,8 @@ def _grid_summary(visible_world: dict, field: PlanimetricField,
         fields["edge_tail_applied"].append(edge_tail_applied)
     result = {name: np.concatenate(values) for name, values in fields.items()}
     result.update({"grid_height": grid_height, "grid_width": grid_width,
-                   "grid_points": grid_height * grid_width})
+                   "grid_points": grid_height * grid_width,
+                   "step_px": step})
     return result
 
 
