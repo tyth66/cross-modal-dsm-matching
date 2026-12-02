@@ -11,7 +11,7 @@ import numpy as np
 from ..dsm_registration import load_grid, pixel_covariance_to_world, register
 from ..masked_ecc import SIGMA0_M
 from ..ortho_structure import QUALIFIED, OrthoStructureReranker
-from ..residual_model import fit_regularized_field
+from ..residual_model import PlanimetricField, fit_regularized_field
 from ..vertical_estimation import component_shifts
 
 MINIMUM_TILE_PIXELS = 8
@@ -199,8 +199,6 @@ def adaptive_tiling(overlap_width_m: float, overlap_height_m: float,
                            int(round(requested_tile_m / resolution_m)))
         tile_px = min(requested_px, target_px)
     step_px = max(1, tile_px // 2)
-    tile_m = tile_px * resolution_m
-    step_m = step_px * resolution_m
     return TilingPlan(
         tile_m=tile_px * resolution_m,
         step_m=step_px * resolution_m,

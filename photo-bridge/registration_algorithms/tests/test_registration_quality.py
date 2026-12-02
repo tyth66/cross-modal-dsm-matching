@@ -196,7 +196,7 @@ def test_register_includes_last_full_tile_when_extent_is_exact_multiple(monkeypa
         return {"dx_m": 0.0, "dy_m": 0.0}
 
     monkeypatch.setattr(dsm_registration, "_register_tile", fake_tile)
-    size, tile, step = 96, 32, 16    # (96 - 32) % 16 == 0: the last tile is full
+    size, tile, _step = 96, 32, 16    # (96 - 32) % 16 == 0: the last tile is full
     joint = np.ones((size, size), bool)
     transform = from_origin(596000.0, 3234000.0, 0.1, 0.1)
     records, _ = register(np.zeros((size, size), np.float32),

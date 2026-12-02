@@ -1,7 +1,6 @@
 """Small shared IO and statistics helpers."""
 from __future__ import annotations
 
-import csv
 import json
 from pathlib import Path
 

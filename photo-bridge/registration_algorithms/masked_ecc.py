@@ -97,8 +97,6 @@ def masked_ecc_surface(visible: np.ndarray, thermal: np.ndarray,
         valid &= m >= 0.5 * zero_shift_area
     ecc = np.full(m.shape, np.nan, float)
     if np.any(valid):
-        mv = v_sum[valid] / m[valid]
-        mt = t_sum[valid] / m[valid]
         numerator = vt_sum[valid] - v_sum[valid] * t_sum[valid] / m[valid]
         var_v = vv_sum[valid] - v_sum[valid] ** 2 / m[valid]
         var_t = tt_sum[valid] - t_sum[valid] ** 2 / m[valid]

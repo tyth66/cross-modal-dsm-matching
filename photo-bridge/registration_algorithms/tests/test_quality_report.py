@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 from registration_algorithms.application.quality import (
     _component_coverage, _jacobian_summary, block_holdout_quality,
-    field_quality, matching_quality, observation_quality, solver_quality,
+    field_quality, matching_quality, solver_quality,
 )
 from registration_algorithms.residual_model import fit_regularized_field
 

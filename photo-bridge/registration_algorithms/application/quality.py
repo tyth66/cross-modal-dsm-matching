@@ -12,7 +12,7 @@ from collections import Counter, defaultdict
 import numpy as np
 import rasterio
 from rasterio.enums import ColorInterp
-from scipy.spatial import cKDTree, ConvexHull, QhullError
+from scipy.spatial import cKDTree
 
 from ..boundary_field import _fit_local, _side_distances, evaluate_boundary_field
 from ..forward_mapping import _field_valid_mask

@@ -41,29 +41,18 @@ read the grid arrays.
 
 ### Risk modes and quality records
 
-- A0 uses the default `risk_model="mixture"`.
-- `--risk-model a2x-r3` (API `risk_model="a2x-r3"`) delivers A2-X r=3: the
-  2 m decision disk and the selected displacement are unchanged; a 3 m
-  risk-only candidate pool only replaces the GLS observation precision.
-  The observation operator follows the frozen r=3 artifacts: the local
-  Hessian covariance is mapped to EN and the candidate scatter is evaluated
-  in the search frame. The global-similarity fit, boundary correction and
-  component mapping are the unchanged production code.
-- `--shadow-a2x` (API `shadow_a2x=True`) delivers A0 and records the paired
-  comparison under `summary.shadow_risk`. Both fields use the same admitted
-  and structurally reranked displacements.
+- The production observation risk model is A0 mixture: peak scatter about the
+  softmax(50·cc)-weighted mean, mapped to EN by `B = diag(r, -r)`, plus a
+  `sigma0 = 0.05 m` floor. It is the only risk implementation.
+- Structurally reranked tiles take the selected candidate's normalized
+  inverse-Hessian covariance instead of the mixture scatter.
 
 The production CLI uses the 2% area target with no fixed tile cap by
 default; `--planimetric-tile-m` is an optional upper bound (run296 = 41.8 m).
 
 ```bash
-# A0 (default) with basic quality report
 python3 tools/run_3d_residual_mapping_pipeline.py --result-dir <run> \
-  --visible-dsm ... --thermal-dsm ... --visible-ortho ... --thermal-ortho ...
-
-# A2-X r=3 with an extended standalone quality report
-python3 tools/run_3d_residual_mapping_pipeline.py --result-dir <run> \
-  --risk-model a2x-r3 --quality-level extended --quality-json quality.json \
+  --quality-level extended --quality-json quality.json \
   --visible-dsm ... --thermal-dsm ... --visible-ortho ... --thermal-ortho ...
 ```
 
@@ -101,7 +90,6 @@ registration_algorithms/
 
 - [CURRENT_ALGORITHM.md](CURRENT_ALGORITHM.md): production algorithm.
 - [ALGORITHM_MATH_MODEL.md](ALGORITHM_MATH_MODEL.md): production math.
-- [A2X_INTEGRATION.md](A2X_INTEGRATION.md): A2-X and quality integration.
 
 ## Tests
 

@@ -8,7 +8,6 @@ the numerical audit evaluate exactly the same operator.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Iterable
 
 import numpy as np
 

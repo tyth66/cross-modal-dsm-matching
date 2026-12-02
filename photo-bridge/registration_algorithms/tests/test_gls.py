@@ -2,8 +2,7 @@ import numpy as np
 import pytest
 
 from registration_algorithms.gls import (
-    build_gls_system, diagnostics, solve_gls_system, solve_regularized_rbf,
-    whitened_design,
+    build_gls_system, diagnostics, solve_regularized_rbf, whitened_design,
 )
 
 
