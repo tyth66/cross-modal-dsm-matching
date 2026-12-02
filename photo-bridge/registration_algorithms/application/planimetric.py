@@ -44,14 +44,12 @@ class PlanimetricInputs:
     ecc_workers: int = 8
     regularized_kernel_m: float | None = None
     regularized_ridge: float = 0.1
+    # Native-ortho structure rerank is the only candidate-selection path: both
+    # orthos are required inputs and the reranker always runs.  It remains a
+    # ranking heuristic, not an independent identity channel (candidate pools
+    # without the true peak still pass).
     visible_ortho: Path | None = None
     thermal_ortho: Path | None = None
-    # Native-ortho re-selection is enabled by default when both orthos are
-    # supplied: the six-station A/B shows a clear gain on both the tuning and
-    # the holdout references.  It remains a ranking heuristic, not an
-    # independent identity channel (candidate pools without the true peak
-    # still pass).
-    structure_rerank: bool = True
     spectral_qa: bool = False
 
 
@@ -71,6 +69,9 @@ def validate_planimetric_inputs(inputs: PlanimetricInputs) -> None:
             continue
         if not value > 0:
             raise ValueError("%s must be positive" % name)
+    if inputs.visible_ortho is None or inputs.thermal_ortho is None:
+        raise ValueError(
+            "structure rerank requires visible_ortho and thermal_ortho")
 
 
 @dataclass(frozen=True)
@@ -244,9 +245,7 @@ def estimate_planimetric(inputs: PlanimetricInputs) -> PlanimetricResult:
             tile_m, step_m, inputs.ecc_workers,
             prior_radius_m=inputs.prior_radius_m,
             include_boundary=True,
-            structure_candidates=bool(inputs.structure_rerank
-                                       and inputs.visible_ortho
-                                       and inputs.thermal_ortho))
+            structure_candidates=True)
         # Ambiguity/alias are recorded per tile as diagnostics only; the
         # displacement-domain filter inside register is the only admission gate.
         accepted_raw = list(records)
@@ -358,10 +357,6 @@ def rescore_structure(records, inputs: PlanimetricInputs, domain) -> dict | None
     candidate's own ECC covariance; every other observation keeps the DSM
     peak and records why.
     """
-    if not inputs.visible_ortho or not inputs.thermal_ortho:
-        return None
-    if not inputs.structure_rerank:
-        return None
     reranker = OrthoStructureReranker(inputs.visible_ortho,
                                       inputs.thermal_ortho,
                                       inputs.visible_world)

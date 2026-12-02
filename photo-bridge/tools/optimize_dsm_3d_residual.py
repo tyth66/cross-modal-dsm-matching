@@ -25,6 +25,10 @@ DEFAULT_VISIBLE_DSM = (REPO_ROOT / "cross-modal-dsm-matching/ortho-data"
                        / "station_141_run_277/visible_dsm.tif")
 DEFAULT_THERMAL_DSM = (REPO_ROOT / "cross-modal-dsm-matching/ortho-data"
                        / "station_141_run_277/thermal_dsm.tif")
+DEFAULT_VISIBLE_ORTHO = (REPO_ROOT / "cross-modal-dsm-matching/ortho-data"
+                         / "station_141_run_277/visible_ortho.tif")
+DEFAULT_THERMAL_ORTHO = (REPO_ROOT / "cross-modal-dsm-matching/ortho-data"
+                         / "station_141_run_277/thermal_ortho.tif")
 DEFAULT_OUT = (REPO_ROOT / "cross-modal-dsm-matching/photo-bridge/outputs/visualizations"
                / "run277_gnss_sg5_20261114_verified" / "thermal_world_model"
                / "dsm_3d_residual_optimized")
@@ -36,6 +40,8 @@ def main(argv=None) -> int:
                         help="directory containing world_model.json")
     parser.add_argument("--visible-dsm", type=Path, default=DEFAULT_VISIBLE_DSM)
     parser.add_argument("--thermal-dsm", type=Path, default=DEFAULT_THERMAL_DSM)
+    parser.add_argument("--visible-ortho", type=Path, default=DEFAULT_VISIBLE_ORTHO)
+    parser.add_argument("--thermal-ortho", type=Path, default=DEFAULT_THERMAL_ORTHO)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--resolution-m", type=float, default=0.1)
     parser.add_argument("--tile-m", type=float, default=40.0,
@@ -61,6 +67,8 @@ def main(argv=None) -> int:
     estimation = estimate_planimetric(PlanimetricInputs(
         visible_dsm=args.visible_dsm.resolve(),
         thermal_dsm=args.thermal_dsm.resolve(),
+        visible_ortho=args.visible_ortho.resolve(),
+        thermal_ortho=args.thermal_ortho.resolve(),
         visible_world=visible_model,
         resolution_m=resolution,
         tile_m=args.tile_m,

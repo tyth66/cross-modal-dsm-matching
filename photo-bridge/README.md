@@ -46,6 +46,9 @@ read the grid arrays.
   `sigma0 = 0.05 m` floor. It is the only risk implementation.
 - Structurally reranked tiles take the selected candidate's normalized
   inverse-Hessian covariance instead of the mixture scatter.
+- Both orthos are required inputs: native-ortho structure rerank is the only
+  candidate-selection path, and there is no skip/fallback branch. Tiles the
+  reranker does not confirm keep their DSM peak.
 
 The production CLI uses the 2% area target with no fixed tile cap by
 default; `--planimetric-tile-m` is an optional upper bound (run296 = 41.8 m).

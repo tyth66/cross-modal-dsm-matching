@@ -91,3 +91,15 @@ def test_estimate_planimetric_rejects_non_positive_scale_parameters(tmp_path):
     with pytest.raises(ValueError, match="resolution_m"):
         estimate_planimetric(PlanimetricInputs(**base,
                                                resolution_m=float("nan")))
+
+
+def test_estimate_planimetric_requires_both_orthos_for_structure_rerank(tmp_path):
+    """Structure rerank is the only candidate path; it cannot be skipped."""
+    base = dict(visible_dsm=tmp_path / "visible.tif",
+                thermal_dsm=tmp_path / "thermal.tif",
+                visible_world={"panels": []})
+    with pytest.raises(ValueError, match="visible_ortho"):
+        estimate_planimetric(PlanimetricInputs(**base))
+    with pytest.raises(ValueError, match="visible_ortho"):
+        estimate_planimetric(PlanimetricInputs(
+            **base, visible_ortho=tmp_path / "visible_ortho.tif"))
