@@ -15,7 +15,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from registration_algorithms.application import (
     FinalPipelineInputs, PlanimetricInputs, run_final_pipeline,
 )
-from registration_algorithms.application.planimetric import A2X_RISK_MODEL
 from registration_algorithms.io_utils import load_json
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -53,8 +52,6 @@ class PipelineConfig:
     planimetric_workers: int = PLANIMETRIC_WORKERS
     planimetric_regularized_kernel_m: float | None = None
     planimetric_regularized_ridge: float = 0.1
-    risk_model: str = "mixture"
-    shadow_a2x: bool = False
     spectral_qa: bool = False
     quality_level: str = "basic"
     quality_json: Path | None = None
@@ -126,8 +123,6 @@ def run_pipeline(config: PipelineConfig) -> dict:
             ecc_workers=config.planimetric_workers,
             regularized_kernel_m=config.planimetric_regularized_kernel_m,
             regularized_ridge=config.planimetric_regularized_ridge,
-            risk_model=config.risk_model,
-            shadow_a2x=config.shadow_a2x,
             spectral_qa=config.spectral_qa,
         ),
         visible_ortho=config.visible_ortho,
@@ -169,8 +164,6 @@ def main(argv=None) -> int:
     parser.add_argument("--planimetric-workers", type=int, default=PLANIMETRIC_WORKERS)
     parser.add_argument("--regularized-kernel-m", type=float, default=None)
     parser.add_argument("--regularized-ridge", type=float, default=0.1)
-    parser.add_argument("--risk-model", choices=("mixture", A2X_RISK_MODEL), default="mixture")
-    parser.add_argument("--shadow-a2x", action="store_true", help="Compare A2-X while delivering A0.")
     parser.add_argument("--spectral-qa", action="store_true", help="Include normal-matrix spectrum diagnostics.")
     parser.add_argument("--quality-level", choices=("off", "basic", "extended"),
                         default="basic", help="Quality report level (default: basic).")
@@ -192,7 +185,7 @@ def main(argv=None) -> int:
         planimetric_workers=args.planimetric_workers,
         planimetric_regularized_kernel_m=args.regularized_kernel_m,
         planimetric_regularized_ridge=args.regularized_ridge,
-        risk_model=args.risk_model, shadow_a2x=args.shadow_a2x, spectral_qa=args.spectral_qa,
+        spectral_qa=args.spectral_qa,
         quality_level=args.quality_level, quality_json=args.quality_json,
     )
     summary = run_pipeline(config)

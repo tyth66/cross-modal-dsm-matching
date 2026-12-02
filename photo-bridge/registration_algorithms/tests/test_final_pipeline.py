@@ -73,8 +73,7 @@ def _planimetric_result():
         structure=None,
         records=accepted, accepted=accepted,
         numeric_qa={},
-        shadow_field=None,
-        risk_model="mixture", timings={},
+        timings={},
     )
 
 

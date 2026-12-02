@@ -14,8 +14,8 @@ from time import perf_counter
 
 from .artifacts import write_json
 from .mapping import MappingInputs, compute_mapping, mapping_result_payload
-from .planimetric import A2X_RISK_MODEL, A2X_RISK_RADIUS_M, PlanimetricInputs, estimate_planimetric
-from .quality import build_quality_report, shadow_quality
+from .planimetric import PlanimetricInputs, estimate_planimetric
+from .quality import build_quality_report
 
 
 @dataclass(frozen=True)
@@ -86,10 +86,6 @@ def run_final_pipeline(inputs: FinalPipelineInputs) -> FinalPipelineResult:
     planimetric = estimate_planimetric(planimetric_inputs)
     planimetric_seconds = perf_counter() - started
     provenance = planimetric_provenance(planimetric)
-    provenance["risk_model"] = planimetric_inputs.risk_model
-    provenance["risk_radius_m"] = (A2X_RISK_RADIUS_M
-                                   if planimetric_inputs.risk_model == A2X_RISK_MODEL
-                                   else None)
     field = planimetric.field
     stages.append({"stage": "planimetric_residual", "in_memory": True})
     mapping_inputs = MappingInputs(
@@ -101,7 +97,6 @@ def run_final_pipeline(inputs: FinalPipelineInputs) -> FinalPipelineResult:
         residual_model_path=Path("in_memory"),
         grid_step=inputs.grid_step,
         grid_mode="summary",
-        shadow_field=planimetric.shadow_field,
     )
     computation = compute_mapping(mapping_inputs)
     mapping_seconds = perf_counter() - started - planimetric_seconds
@@ -128,17 +123,6 @@ def run_final_pipeline(inputs: FinalPipelineInputs) -> FinalPipelineResult:
                 write_json(inputs.quality_json, quality, compact=True)
             except Exception as exc:
                 quality["write_error"] = "%s: %s" % (type(exc).__name__, exc)
-    if planimetric_inputs.shadow_a2x:
-        try:
-            computation.summary["shadow_risk"] = {
-                "risk_model": A2X_RISK_MODEL, "risk_radius_m": A2X_RISK_RADIUS_M,
-                **shadow_quality(computation.panel_rows, computation.shadow_panel_rows),
-            }
-        except Exception as exc:
-            computation.summary["shadow_risk"] = {
-                "risk_model": A2X_RISK_MODEL, "risk_radius_m": A2X_RISK_RADIUS_M,
-                "error": "%s: %s" % (type(exc).__name__, exc),
-            }
     computation.summary["planimetric"] = provenance
     computation.summary["outputs"] = [str(inputs.output_json)]
     computation.summary["residual_model"] = "in_memory"

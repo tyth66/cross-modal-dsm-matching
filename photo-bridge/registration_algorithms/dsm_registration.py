@@ -114,51 +114,21 @@ def pixel_covariance_to_world(covariance_px, resolution):
     return flip @ np.asarray(covariance_px, float) @ flip.T
 
 
-def observation_covariance(candidates, resolution, model="mixture",
-                           selected=None):
-    """Per-tile observation covariance under a risk model.
+def observation_covariance(candidates, resolution):
+    """Per-tile observation covariance under the A0 mixture risk model.
 
-    ``mixture`` uses peak scatter, ``local`` uses the peak's inverse Hessian,
-    and ``selected`` adds candidate-local covariance and scatter about the
-    selected displacement. All add a sigma0 floor.
-
-    Every risk term is expressed in the search (pixel-shift) frame and mapped
-    to EN by the same 2x2 transform, so east/north correlation keeps one
-    frame: ``Sigma = B M B^T + sigma0^2 I``.
+    Peaks are weighted by softmax(beta * cc) about their probability-weighted
+    mean; the peak scatter and the sigma0 floor are mapped to EN by the same
+    2x2 transform: ``Sigma = B M B^T + sigma0^2 I``.
     """
     scores = np.asarray([item["cc"] for item in candidates], float)
     shifts = np.asarray([[item["sx"], item["sy"]] for item in candidates], float)
     logits = SOFTMAX_BETA * (scores - float(np.max(scores)))
     pi = np.exp(logits)
     pi /= max(float(np.sum(pi)), 1e-12)
-    if selected is None:
-        selected_px = shifts[0]
-    else:
-        selected_px = np.array([float(selected[0]) / resolution,
-                                -float(selected[1]) / resolution])
-    if model == "local":
-        index = int(np.argmin(np.linalg.norm(shifts - selected_px, axis=1)))
-        covariance_px = np.asarray(candidates[index]["covariance_px"], float)
-    elif model == "mixture":
-        mean = pi @ shifts
-        centered = shifts - mean
-        covariance_px = (centered.T * pi) @ centered
-    elif model == "selected":
-        # A2-X r=3.  The selected peak's local covariance C_k and the
-        # candidate offsets delta_k are both search-frame quantities, so they
-        # share one transform:
-        #   Sigma = B [sum_k pi_k (C_k + delta_k delta_k^T)] B^T + sigma0^2 I
-        # Mixing a transformed local term with an untransformed scatter term
-        # flipped the sign of the east/north correlation only.
-        local = np.asarray([item["covariance_px"] for item in candidates],
-                           float)
-        delta = shifts - selected_px
-        covariance_px = (np.einsum("k,kij->ij", pi, local)
-                         + (delta.T * pi) @ delta)
-        return (pixel_covariance_to_world(covariance_px, resolution)
-                + (SIGMA0_M ** 2) * np.eye(2))
-    else:
-        raise ValueError("unknown observation risk model: %s" % model)
+    mean = pi @ shifts
+    centered = shifts - mean
+    covariance_px = (centered.T * pi) @ centered
     return (pixel_covariance_to_world(covariance_px, resolution)
             + (SIGMA0_M ** 2) * np.eye(2))
 
@@ -179,10 +149,7 @@ def _register_tile(visible, thermal, joint, transform, resolution,
                    tile: int, row: int, column: int, top: int, left: int,
                    prior_radius_m: float = 2.0,
                    min_valid_fraction: float = 0.5,
-                   structure_candidates: bool = False,
-                   risk_model: str = "mixture",
-                   risk_radius_m: float | None = None,
-                   collect_risk_radius_m: float | None = None):
+                   structure_candidates: bool = False):
     """Register one tile and return it as an observation.
 
     The ECC search is computed over the candidate-dependent common mask, not
@@ -288,21 +255,7 @@ def _register_tile(visible, thermal, joint, transform, resolution,
 
     competing_separation_m = _competing_separation(forward, resolution)
 
-    pool = forward
-    model = "selected" if risk_model == "selected" else risk_model
-    wider_risk = risk_radius_m is not None and risk_radius_m > prior_radius_m + 1e-9
-    radius_m = risk_radius_m if wider_risk else collect_risk_radius_m
-    risk_candidates = []
-    if radius_m is not None:
-        risk_candidates = masked_ecc_candidates(
-            first, second, mask, resolution, top_k=64,
-            prior=prior, radius_px=max(8.0, radius_m / resolution),
-            surface=surface, peaks=peaks)
-    if wider_risk:
-        pool = risk_candidates
-        model = "selected"
-    covariance = observation_covariance(pool, resolution, model,
-                                        selected=(dx, dy))
+    covariance = observation_covariance(forward, resolution)
     sigma_e = float(np.sqrt(max(covariance[0, 0], 0.0)))
     sigma_n = float(np.sqrt(max(covariance[1, 1], 0.0)))
     sigma_en = float(covariance[0, 1])
@@ -333,11 +286,6 @@ def _register_tile(visible, thermal, joint, transform, resolution,
         "candidate_count": len(forward),
         "candidates": forward,
         "structure_candidates": structure_pool,
-        "risk_candidates": [{"dx_m": float(item["sx"] * resolution),
-                             "dy_m": float(-item["sy"] * resolution),
-                             "rho": float(item["cc"]),
-                             "covariance_px": item["covariance_px"]}
-                            for item in risk_candidates],
         "candidate_mode_count": int(mode_quality["mode_count"]),
         "candidate_top_mass": float(mode_quality["top_mass"]),
         "candidate_second_mass": float(mode_quality["second_mass"]),
@@ -615,10 +563,7 @@ def _edge_tasks(height, width, tile, step, pad):
 def register(visible, thermal, joint, transform, resolution,
              tile_m: float, step_m: float, workers: int = 1,
              prior_radius_m: float = 2.0, include_boundary: bool = False,
-             structure_candidates: bool = False,
-             risk_model: str = "mixture",
-             risk_radius_m: float | None = None,
-             collect_risk_radius_m: float | None = None):
+             structure_candidates: bool = False):
     tile = int(round(tile_m / resolution))
     step = int(round(step_m / resolution))
     height, width = joint.shape
@@ -636,10 +581,7 @@ def register(visible, thermal, joint, transform, resolution,
         return _register_tile(visible, thermal, joint, transform,
                               resolution, tile, row, column, top, left,
                               prior_radius_m=prior_radius_m,
-                              structure_candidates=structure_candidates,
-                              risk_model=risk_model,
-                              risk_radius_m=risk_radius_m,
-                              collect_risk_radius_m=collect_risk_radius_m)
+                              structure_candidates=structure_candidates)
     workers = max(1, int(workers))
     if workers > 1 and len(tasks) > 1:
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -655,10 +597,7 @@ def register(visible, thermal, joint, transform, resolution,
                     visible, thermal, joint, transform, resolution,
                     tile, 0, 0, task["top"], task["left"],
                     prior_radius_m=prior_radius_m, min_valid_fraction=0.50,
-                    structure_candidates=structure_candidates,
-                    risk_model=risk_model,
-                    risk_radius_m=risk_radius_m,
-                    collect_risk_radius_m=collect_risk_radius_m)
+                    structure_candidates=structure_candidates)
                 if record is None:
                     return None
                 sample = transform * (task["sample_x"] + 0.5,
@@ -691,10 +630,7 @@ def register(visible, thermal, joint, transform, resolution,
                     padded_visible, padded_thermal, padded_joint,
                     padded_transform, resolution, tile, 0, 0, top, left,
                     prior_radius_m=prior_radius_m, min_valid_fraction=0.25,
-                    structure_candidates=structure_candidates,
-                    risk_model=risk_model,
-                    risk_radius_m=risk_radius_m,
-                    collect_risk_radius_m=collect_risk_radius_m)
+                    structure_candidates=structure_candidates)
             if workers > 1 and len(edge_tasks) > 1:
                 with ThreadPoolExecutor(max_workers=workers) as pool:
                     edge_results = list(pool.map(process_edge, edge_tasks))

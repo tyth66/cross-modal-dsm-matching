@@ -831,26 +831,6 @@ def mapping_quality(field, panel_rows, world, thermal_ortho, *,
     return report
 
 
-def shadow_quality(primary, shadow) -> dict:
-    baseline = {r["panel_id"]: r for r in primary
-                if r["point"] == "center" and r["valid"]}
-    candidate = {r["panel_id"]: r for r in shadow
-                 if r["point"] == "center" and r["valid"]}
-    common = baseline.keys() & candidate.keys()
-    differences = [np.hypot(baseline[key]["east_thermal"] - candidate[key]["east_thermal"],
-                            baseline[key]["north_thermal"] - candidate[key]["north_thermal"])
-                   for key in sorted(common)]
-    return dict(compared_panels=len(common),
-                center_difference_m=stats(differences),
-                coverage_set_difference=len(baseline.keys() ^ candidate.keys()),
-                corrected_dsm_center_changed=sum(
-                    baseline[key]["target_valid"] != candidate[key]["target_valid"]
-                    for key in common),
-                conservative_changed=sum(
-                    baseline[key]["component_conservative_valid"]
-                    != candidate[key]["component_conservative_valid"]
-                    for key in common))
-
 
 def build_quality_report(planimetric, computation, world, thermal_ortho, *,
                          level: str = "basic", timings=None,

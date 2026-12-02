@@ -1,8 +1,10 @@
 # 当前正式算法（run 296）
 
-更新时间：2026-11-30
+更新时间：2026-12-02
 
-测试：135 passed（生产测试）
+测试：147 passed（生产测试）
+
+2026-12-02 变更：唯一生产风险模型收敛为 A0 mixture，删除 A2-X 风险模型、shadow 执行路径与实验 CLI（`--risk-model`、`--shadow-a2x`）；删除 mapping/quality 中的 shadow 字段与 `a2x_observations`。删除前后六站生产数值逐位一致（max EN/UV diff = 0.0，保守翻转 0，拓扑变化 0）。
 
 2026-11-30 变更：入场漂移域改由候选无争议观测估计；原生正射结构重排默认开启（`structure_rerank`）；支撑改为凸包 + 距离，输出四级分级和坐标不确定度；边界修正增加局部质量门；重排解需通过入场域复核并使用候选自身协方差。
 
@@ -98,10 +100,7 @@ n_i 按连续平均覆盖密度精确积分：对边长 T 的轴对齐正方形�
 
     n_i = max(1, Σ_j (1 - |e_i - e_j|/T)+ (1 - |n_i - n_j|/T)+ )
 
-即 Ω_i 内覆盖数 C(x)=Σ_j 1_{Ω_j}(x) 的平均值。旧实现用 cell=T/8 的轴对齐栅格
-做盒式近似，覆盖率被系统性高估约 20–30%，且栅格相位随坐标系旋转/翻转改变，
-同一几何在旋转 90° 后内点集合不同（run296 实测梯度差 18.8%）。精确积分对平移、
-90° 旋转与轴翻转严格不变。
+即 Ω_i 内覆盖数 C(x)=Σ_j 1_{Ω_j}(x) 的平均值。该积分对平移、90° 旋转与轴翻转严格不变。
 
 ### 参数
 
@@ -122,37 +121,36 @@ n_i 按连续平均覆盖密度精确积分：对边长 T 的轴对齐正方形�
 
 ### IRLS 状态语义
 
-鲁棒相似项固定执行 4 轮。返回的旋转/平移来自第 4 轮求解所用的内点集，而返回的
-mask 是第 4 轮更新后的内点集；GLS-RBF 的权重使用更新后的 mask。两者最多相差一轮的
-内点变化，六站实测 0–12 个瓦片。
-
-这是固定迭代终止的标准做法：若要求相似项参数与 RBF 权重严格同源，等价于用更新后
-mask 再解一次相似项（即多跑一轮）。六站对照实测该补解使位移场变化不超过 2.4 cm、
-QA 指标变化不超过 0.1%、保守标记翻转 0 个；而冻结最后求解状态反而使场移动 1.5–9.5 cm、
-run296 出现 3 个保守翻转。因此保留现设计（审计见
-`outputs/irls_consistency_study/`）。
+鲁棒相似项固定执行 4 轮：每轮在上一轮内点集上做加权最小二乘，按残差重算
+`τ = max(3×1.4826×MAD, 0.5 m)` 并更新内点集。返回的旋转/平移来自第 4 轮求解，
+返回的 mask 是第 4 轮更新后的内点集；GLS-RBF 使用更新后的 mask 对全部观测降权
+（内点 1.0，外点 0.2）。即相似项参数比最终权重滞后一轮，这是固定迭代终止的确定语义。
 
 ECC 的 2×2 协方差通过广义加权残差进入 RBF 拟合，是唯一 RBF 权重路径；不再提供标量权重回退。高通已从算法与 CLI 中移除。
 
-观测协方差有两条来源：默认取 top-5 候选的 softmax 加权散布（模式间不确定性）；结构重排替换的 tile 改用所选候选的归一化逆 Hessian 协方差（模式内，均值方差 1 px²）。两者尺度不同，替换 tile 的 GLS 权重约为无争议首峰的五分之一。
+### A0 观测风险矩阵
 
-### A2-X r=3（可选生产模式）
-
-`risk_model="a2x-r3"`（CLI `--risk-model a2x-r3`）保持决策搜索半径 2 m、选中位移、准入和结构重排不变，只用 3 m 风险池替换观测精度：
+唯一生产风险模型。对 tile 的候选峰 {s_k, ρ_k}：
 
 ```text
-Σ_i = B [ Σ_k π_ik (C_ik^px + δ_ik δ_ik^T) ] B^T + σ0² I
-B = diag(r, -r)
-π_ik = softmax(50 ρ_ik)
+π_k = softmax_k(50 ρ_k)
+s̄  = Σ_k π_k s_k
+M   = Σ_k π_k (s_k − s̄)(s_k − s̄)^T
+Σ   = B M B^T + σ0² I,   B = diag(r, −r),   σ0 = 0.05 m
 ```
 
-- `C_ik^px` 为候选归一化逆 Hessian（特征值限制 0.05–10 px²，均值 1 px²）；
-- `δ_ik` 为候选相对选中位移的像素偏移，`r=0.1 m`；候选级风险（局部 Hessian + 候选散布）在搜索帧内先相加，再由同一个 `B` 变到 EN。2026-12-01 修复前散布项未过 `B`，导致 E/N 相关项与局部项符号相反；
-- 加 `σ0=0.05 m` 地板；方向精度在 GLS 内按中位平均精度归一化；
-- 结构重排确认的 tile 保留候选自身协方差，未被替换的 tile 使用上式；
-- A0 默认 `risk_model="mixture"`，A2-X 仅作为显式可选模式；`shadow_a2x` 同时记录 A0/A2-X 差异。
+单候选时 M=0，Σ=σ0²I。结构重排替换的 tile 改用所选候选的归一化逆 Hessian 协方差
+（模式内，均值方差 1 px²）；这类 tile 的 GLS 权重约为无争议首峰的五分之一。
 
-六站冻结回放（30 个目视点，**使用修复前的 A2-X 算子**，修复后需重新评估）：A0 6.016 m → A2-X 5.056 m；18 点留出 4.551 m → 3.609 m；留出中位 258 mm → 183 mm；六站组件坐标与冻结工件逐位一致（最大差 1e-15 m 量级）。
+### GLS-RBF 目标
+
+```text
+min_c  Σ_i (r_i − Φ_i c)^T Σ_i^{-1} (r_i − Φ_i c) + ridge · ‖c‖²
+```
+
+r_i 为相似项残差，Φ_i 为核矩阵行（核长 `L=max(2.5T,4δ0)`），Σ_i 为上式观测协方差
+（GLS 内按中位平均精度归一化），ridge=0.1。白化后的正规方程在 `gls.py` 求解。
+
 ## 4. 支撑
 
 连续支撑置信度：
@@ -236,6 +234,9 @@ s in [0, 2T]
 
 conservative = source_valid AND field_supported AND target_valid
 
+组件映射按 5 点（中心 + 四角）刚体平移：Δ = 场在 5 点处的修正均值，5 点加同一 Δ
+（热像像素坐标），不做旋转或缩放；四角各自保留覆盖与支撑判定。
+
 生产覆盖来自热像 DSM 的原生网格。原始五点中至少一点有有效高程时，组件纳入映射结果。修正后覆盖和场支持用于诊断，输出仍采用热像正射像素坐标。
 
 ## 6. 正式文件
@@ -244,10 +245,8 @@ conservative = source_valid AND field_supported AND target_valid
 
 - `outputs/run296/visible_to_thermal_mapping/visible_to_thermal_mapping_result.json`
 - `outputs/run296/visible_world_model/world_model.json`
-- `outputs/a2x_integration/acceptance_summary.json`
-- `outputs/a2x_integration/quality_run296_a0_basic.json`
-- `outputs/a2x_integration/quality_run296_a0_extended.json`
-- `outputs/a2x_integration/quality_run296_a2x_basic.json`
+- `outputs/production_cleanup/baseline/q296.json`（清理前基线）
+- `outputs/production_cleanup/cleaned/q296.json`（清理后回归）
 
 历史研究工件、可视化与实验目录已移除；生产工件不再包含 `edge_confidence`、`consistent`、`fb_error_m`、`reverse_cc` 等旧字段。
 

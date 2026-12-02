@@ -8,8 +8,7 @@ from time import perf_counter
 
 import numpy as np
 
-from ..dsm_registration import (load_grid, observation_covariance,
-                                pixel_covariance_to_world, register)
+from ..dsm_registration import load_grid, pixel_covariance_to_world, register
 from ..masked_ecc import SIGMA0_M
 from ..ortho_structure import QUALIFIED, OrthoStructureReranker
 from ..residual_model import fit_regularized_field
@@ -31,10 +30,6 @@ TARGET_TILE_AREA_RATIO = 0.02
 TARGET_FIELD_MAX_DISTANCE_SHORT_RATIO = 0.30
 MIN_FIELD_MAX_DISTANCE_M = 10.0
 MAX_FIELD_MAX_DISTANCE_M = 30.0
-A2X_RISK_MODEL = "a2x-r3"
-A2X_RISK_RADIUS_M = 3.0
-
-
 @dataclass(frozen=True)
 class PlanimetricInputs:
     visible_dsm: Path
@@ -57,11 +52,6 @@ class PlanimetricInputs:
     # independent identity channel (candidate pools without the true peak
     # still pass).
     structure_rerank: bool = True
-    # Observation covariance entering the GLS field: "mixture" is the
-    # top-5 candidate scatter (between-mode ambiguity); "local" is the
-    # selected peak's normalized inverse-Hessian covariance (within-mode).
-    risk_model: str = "mixture"
-    shadow_a2x: bool = False
     spectral_qa: bool = False
 
 
@@ -81,14 +71,6 @@ def validate_planimetric_inputs(inputs: PlanimetricInputs) -> None:
             continue
         if not value > 0:
             raise ValueError("%s must be positive" % name)
-    if inputs.risk_model not in ("mixture", A2X_RISK_MODEL):
-        raise ValueError(f"unsupported risk_model {inputs.risk_model!r}")
-    if inputs.shadow_a2x and inputs.risk_model != "mixture":
-        raise ValueError("shadow_a2x requires the A0 mixture risk model")
-    if (inputs.shadow_a2x or inputs.risk_model == A2X_RISK_MODEL) and (
-        inputs.prior_radius_m != 2.0
-    ):
-        raise ValueError("A2-X requires the 2 m decision radius and standard structure reranking")
 
 
 @dataclass(frozen=True)
@@ -161,8 +143,6 @@ class PlanimetricResult:
     attempts: tuple[dict, ...]
     structure: dict | None = None
     numeric_qa: dict | None = None
-    shadow_field: PlanimetricField | None = None
-    risk_model: str = "mixture"
     timings: dict | None = None
 
 
@@ -238,8 +218,6 @@ def adaptive_tiling(overlap_width_m: float, overlap_height_m: float,
 
 def estimate_planimetric(inputs: PlanimetricInputs) -> PlanimetricResult:
     validate_planimetric_inputs(inputs)
-    use_a2x = inputs.risk_model == A2X_RISK_MODEL
-    collect_a2x = use_a2x or inputs.shadow_a2x
     resolution = inputs.resolution_m
     started = perf_counter()
     prepared = prepare_planimetric_inputs(
@@ -270,13 +248,7 @@ def estimate_planimetric(inputs: PlanimetricInputs) -> PlanimetricResult:
             include_boundary=True,
             structure_candidates=bool(inputs.structure_rerank
                                        and inputs.visible_ortho
-                                       and inputs.thermal_ortho),
-            # A2-X keeps the 2 m decision disk.  The 3 m pool is used only
-            # for the observation precision, exactly as in the frozen A2-X
-            # r=3 experiment.
-            risk_model="selected" if use_a2x else inputs.risk_model,
-            risk_radius_m=A2X_RISK_RADIUS_M if use_a2x else None,
-            collect_risk_radius_m=A2X_RISK_RADIUS_M if collect_a2x else None)
+                                       and inputs.thermal_ortho))
         # Ambiguity/alias are recorded per tile as diagnostics only; the
         # displacement-domain filter inside register is the only admission gate.
         accepted_raw = list(records)
@@ -317,11 +289,6 @@ def estimate_planimetric(inputs: PlanimetricInputs) -> PlanimetricResult:
     outliers = len(records) - len(accepted)
     if not accepted:
         raise ValueError("no usable DSM tiles produced a finite registration")
-    # Shadow mode keeps A0 as the delivered field and fits A2-X beside it.
-    # The formal A2-X mode already carries the selected covariance from
-    # register() and therefore fits accepted rows directly.
-    a2x_rows = (a2x_observations(accepted, resolution)
-                if inputs.shadow_a2x else None)
     fit_options = dict(tile_m=tile_m,
         max_distance_m=field_support.max_distance_m,
         kernel_length_m=inputs.regularized_kernel_m,
@@ -331,7 +298,6 @@ def estimate_planimetric(inputs: PlanimetricInputs) -> PlanimetricResult:
     field = fit_regularized_field(
         accepted, **fit_options,
         diagnostics=numeric_qa, spectral_diagnostics=inputs.spectral_qa)
-    shadow_field = fit_regularized_field(a2x_rows, **fit_options) if inputs.shadow_a2x else None
     fit_seconds = perf_counter() - fit_started
     numeric_qa.update({
         "tile_m": float(tile_m), "step_m": float(step_m),
@@ -359,8 +325,6 @@ def estimate_planimetric(inputs: PlanimetricInputs) -> PlanimetricResult:
             requested_tile_m=plan.requested_tile_m,
             requested_step_m=plan.requested_step_m),
         attempts=tuple(attempts), structure=structure, numeric_qa=numeric_qa,
-        shadow_field=shadow_field,
-        risk_model=inputs.risk_model,
         timings={"prepare_s": prepared_seconds,
                  "matching_s": matching_seconds,
                  "structure_s": structure_seconds,
@@ -368,32 +332,6 @@ def estimate_planimetric(inputs: PlanimetricInputs) -> PlanimetricResult:
                  "components_s": components_seconds,
                  "total_s": perf_counter() - started})
 
-
-def a2x_observations(records, resolution_m: float):
-    """Reweight A0 rows with the frozen A2-X selected-covariance rule.
-
-    Structure-confirmed rows already carry the candidate-local covariance set
-    by rescore_structure; the frozen A2-X r=3 experiment kept that value and
-    only replaced the covariance of rows that were not structurally promoted.
-    """
-    output = []
-    for row in records:
-        if row.get("structure_status") == QUALIFIED:
-            output.append(dict(row))
-            continue
-        if not row.get("risk_candidates"):
-            output.append(dict(row))
-            continue
-        candidates = [dict(sx=peak["dx_m"] / resolution_m,
-                           sy=-peak["dy_m"] / resolution_m,
-                           cc=peak["rho"], covariance_px=peak["covariance_px"])
-                      for peak in row["risk_candidates"]]
-        covariance = observation_covariance(candidates, resolution_m, "selected",
-                                             selected=(row["dx_m"], row["dy_m"]))
-        output.append(dict(row, sigma_e=float(np.sqrt(covariance[0, 0])),
-                           sigma_n=float(np.sqrt(covariance[1, 1])),
-                           sigma_en=float(covariance[0, 1])))
-    return output
 
 
 def _inside_domain(domain, east, north) -> bool:

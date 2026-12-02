@@ -32,7 +32,6 @@ class MappingInputs:
     field_chunk_workers: int = 2
     grid_mode: str = "full"
     thermal_dsm: Path | None = None
-    shadow_field: PlanimetricField | None = None
 
 
 @dataclass(frozen=True)
@@ -41,7 +40,6 @@ class MappingComputation:
     grid: Mapping[str, np.ndarray]
     summary: dict
     thermal_resolution: float
-    shadow_panel_rows: tuple[dict, ...] = ()
     thermal_bounds: tuple[float, float, float, float] = ()
 
 
@@ -87,9 +85,6 @@ def compute_mapping(inputs: MappingInputs) -> MappingComputation:
                              field_chunk_workers=inputs.field_chunk_workers,
                              coverage_transform=coverage_transform)
         panel_rows = panel_points(inputs.visible_world, field, *panel_args, **panel_options)
-        shadow_rows = (panel_points(inputs.visible_world, inputs.shadow_field,
-                                    *panel_args, **panel_options)
-                       if inputs.shadow_field is not None else ())
         grid = grid_mapping(
             inputs.visible_world, field, visible_ortho.transform,
             visible_ortho.width, visible_ortho.height,
@@ -209,7 +204,6 @@ def compute_mapping(inputs: MappingInputs) -> MappingComputation:
         grid = _compact_grid(grid)
     return MappingComputation(panel_rows=tuple(panel_rows), grid=grid,
                               summary=summary, thermal_resolution=thermal_resolution,
-                              shadow_panel_rows=tuple(shadow_rows),
                               thermal_bounds=tuple(thermal_bounds))
 
 MAPPING_POLICY = (
