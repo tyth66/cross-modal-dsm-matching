@@ -77,7 +77,9 @@ def masked_ecc_surface(visible: np.ndarray, thermal: np.ndarray,
         max_shift_px = min(height, width) // 2
     limit = max(0, min(int(max_shift_px), height - 1, width - 1))
     shifts = np.arange(-limit, limit + 1)
-    shape = (2 * height, 2 * width)
+    # Lags up to +-limit need a linear correlation of at least height+limit;
+    # padding to 2*height doubled the FFT work for no extra information.
+    shape = (height + limit, width + limit)
     f_mask = np.fft.rfft2(mask, s=shape)
     f_v = np.fft.rfft2(mask * v, s=shape)
     f_t = np.fft.rfft2(mask * t, s=shape)

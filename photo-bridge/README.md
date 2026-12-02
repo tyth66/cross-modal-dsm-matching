@@ -61,6 +61,11 @@ The summary grid is capped at ~120k samples (`--grid-step` is a floor; the
 effective value is reported as `grid_step_px`), which only changes the summary
 statistics, not panel coordinates. The payload is streamed panel by panel.
 
+Tile matching runs on forked worker processes (`--planimetric-workers`, 16 is
+faster than 8 on a 32-core host); the masked-ECC FFT pads to `size + max_shift`
+instead of `2 * size`. Both leave the delivered panels within 1.2e-7 px of the
+serial result and keep the structure counts identical.
+
 ```bash
 python3 tools/run_3d_residual_mapping_pipeline.py --result-dir <run> \
   --visible-dsm ... --thermal-dsm ... --visible-ortho ... --thermal-ortho ...

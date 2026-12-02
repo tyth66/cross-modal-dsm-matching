@@ -213,3 +213,35 @@ def test_prior_window_excludes_peak_outside_radius(monkeypatch):
     assert any(abs(item["sx"] - 30.0) < 0.1 for item in without_prior)
     assert not any(abs(item["sx"] - 30.0) < 0.1 for item in with_prior)
 
+
+def test_masked_ecc_surface_matches_brute_force():
+    """The reduced FFT padding must reproduce the exact masked NCC."""
+    from registration_algorithms.masked_ecc import masked_ecc_surface
+
+    rng = np.random.default_rng(5)
+    visible = rng.normal(size=(18, 22))
+    thermal = rng.normal(size=(18, 22))
+    mask = np.ones((18, 22), bool)
+    mask[:3] = False
+    limit = 4
+    shifts, ecc, _ = masked_ecc_surface(visible, thermal, mask,
+                                        max_shift_px=limit)
+
+    def brute(dy, dx):
+        height, width = visible.shape
+        ys1 = slice(max(0, dy), min(height, height + dy))
+        xs1 = slice(max(0, dx), min(width, width + dx))
+        ys2 = slice(max(0, -dy), min(height, height - dy))
+        xs2 = slice(max(0, -dx), min(width, width - dx))
+        common = mask[ys1, xs1] & mask[ys2, xs2]
+        v = visible[ys1, xs1][common]
+        t = thermal[ys2, xs2][common]
+        if common.sum() < 1 or v.std() == 0 or t.std() == 0:
+            return np.nan
+        return float(np.corrcoef(v, t)[0, 1])
+
+    for iy, dy in enumerate(shifts):
+        for ix, dx in enumerate(shifts):
+            expected = brute(int(-dy), int(-dx))
+            if np.isfinite(expected):
+                assert ecc[iy, ix] == pytest.approx(expected, abs=1e-12)

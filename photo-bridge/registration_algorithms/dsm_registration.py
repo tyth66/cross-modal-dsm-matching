@@ -1,7 +1,9 @@
 """DSM registration and planimetric field estimation."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+import multiprocessing
+import os
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import math
 from pathlib import Path
 
@@ -81,8 +83,13 @@ def load_grid(visible: Path, thermal: Path, resolution: float,
                      & (array > elevation_range[0]) & (array < elevation_range[1]))
             return array, valid
 
-        visible_z, visible_valid = sample(first, visible_range)
-        thermal_z, thermal_valid = sample(second, thermal_range)
+        # The two warps touch independent datasets; running them concurrently
+        # overlaps their I/O instead of serialising two full reads.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            visible_job = pool.submit(sample, first, visible_range)
+            thermal_job = pool.submit(sample, second, thermal_range)
+            visible_z, visible_valid = visible_job.result()
+            thermal_z, thermal_valid = thermal_job.result()
     return visible_z, visible_valid, thermal_z, thermal_valid, transform, (west, north)
 
 
@@ -560,6 +567,65 @@ def _edge_tasks(height, width, tile, step, pad):
     return sorted(tasks)
 
 
+# Forked tile workers inherit the DSM grids through copy-on-write; tile
+# registration is pure, so process-level parallelism is bit-identical to the
+# serial loop and scales better than threads (numpy/cv2 release the GIL only
+# for part of the work).
+_TILE_WORKER = None
+
+
+def _tile_worker_main(task):
+    (visible, thermal, joint, transform, resolution, tile,
+     prior_radius_m, structure_candidates) = _TILE_WORKER
+    row, column, top, left = task
+    return _register_tile(visible, thermal, joint, transform, resolution,
+                          tile, row, column, top, left,
+                          prior_radius_m=prior_radius_m,
+                          structure_candidates=structure_candidates)
+
+
+def _tile_worker_boundary(task):
+    (visible, thermal, joint, transform, resolution, tile,
+     prior_radius_m, structure_candidates) = _TILE_WORKER
+    record = _register_tile(visible, thermal, joint, transform, resolution,
+                            tile, 0, 0, task["top"], task["left"],
+                            prior_radius_m=prior_radius_m,
+                            min_valid_fraction=0.50,
+                            structure_candidates=structure_candidates)
+    if record is None:
+        return None
+    sample = transform * (task["sample_x"] + 0.5, task["sample_y"] + 0.5)
+    record["sample_east"] = float(sample[0])
+    record["sample_north"] = float(sample[1])
+    record["boundary_shift_m"] = float(task["shift_m"])
+    return record
+
+
+def _tile_worker_edge(task):
+    (visible, thermal, joint, transform, resolution, tile,
+     prior_radius_m, structure_candidates) = _TILE_WORKER
+    top, left = task
+    return _register_tile(visible, thermal, joint, transform, resolution,
+                          tile, 0, 0, top, left,
+                          prior_radius_m=prior_radius_m,
+                          min_valid_fraction=0.25,
+                          structure_candidates=structure_candidates)
+
+
+def _map_register_tasks(tasks, worker, workers, state):
+    global _TILE_WORKER
+    _TILE_WORKER = state
+    workers = max(1, int(workers))
+    if workers > 1 and len(tasks) > 1:
+        if os.name == "posix":
+            with ProcessPoolExecutor(
+                    max_workers=workers, initializer=None,
+                    mp_context=multiprocessing.get_context("fork")) as pool:
+                return list(pool.map(worker, tasks))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(worker, tasks))
+    return [worker(task) for task in tasks]
+
 def register(visible, thermal, joint, transform, resolution,
              tile_m: float, step_m: float, workers: int = 1,
              prior_radius_m: float = 2.0, include_boundary: bool = False,
@@ -576,44 +642,19 @@ def register(visible, thermal, joint, transform, resolution,
     tasks = [(row, column, top, left)
              for row, top in enumerate(range(0, height - tile + 1, step))
              for column, left in enumerate(range(0, width - tile + 1, step))]
-    def process(task):
-        row, column, top, left = task
-        return _register_tile(visible, thermal, joint, transform,
-                              resolution, tile, row, column, top, left,
-                              prior_radius_m=prior_radius_m,
-                              structure_candidates=structure_candidates)
-    workers = max(1, int(workers))
-    if workers > 1 and len(tasks) > 1:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            results = list(pool.map(process, tasks))
-    else:
-        results = [process(task) for task in tasks]
+    main_state = (visible, thermal, joint, transform, resolution, tile,
+                  prior_radius_m, structure_candidates)
+    results = _map_register_tasks(tasks, _tile_worker_main, workers,
+                                  main_state)
     if include_boundary:
         boundary_tasks = _contour_boundary_tasks(
             joint, tile, step, transform, resolution)
         if boundary_tasks:
-            def process_boundary(task):
-                record = _register_tile(
-                    visible, thermal, joint, transform, resolution,
-                    tile, 0, 0, task["top"], task["left"],
-                    prior_radius_m=prior_radius_m, min_valid_fraction=0.50,
-                    structure_candidates=structure_candidates)
-                if record is None:
-                    return None
-                sample = transform * (task["sample_x"] + 0.5,
-                                      task["sample_y"] + 0.5)
-                record["sample_east"] = float(sample[0])
-                record["sample_north"] = float(sample[1])
-                record["boundary_shift_m"] = float(task["shift_m"])
-                return record
-            if workers > 1 and len(boundary_tasks) > 1:
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    boundary_results = list(pool.map(
-                        process_boundary, boundary_tasks))
-            else:
-                boundary_results = [process_boundary(task)
-                                    for task in boundary_tasks]
-            results.extend(boundary_results)
+            boundary_state = (visible, thermal, joint, transform, resolution,
+                              tile, prior_radius_m, structure_candidates)
+            results.extend(_map_register_tasks(
+                boundary_tasks, _tile_worker_boundary, workers,
+                boundary_state))
         else:
             pad = tile // 2
             padded_visible = np.pad(visible, ((pad, pad), (pad, pad)),
@@ -624,18 +665,10 @@ def register(visible, thermal, joint, transform, resolution,
                                   mode="constant", constant_values=False)
             padded_transform = transform * Affine.translation(-pad, -pad)
             edge_tasks = _edge_tasks(height, width, tile, step, pad)
-            def process_edge(task):
-                top, left = task
-                return _register_tile(
-                    padded_visible, padded_thermal, padded_joint,
-                    padded_transform, resolution, tile, 0, 0, top, left,
-                    prior_radius_m=prior_radius_m, min_valid_fraction=0.25,
-                    structure_candidates=structure_candidates)
-            if workers > 1 and len(edge_tasks) > 1:
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    edge_results = list(pool.map(process_edge, edge_tasks))
-            else:
-                edge_results = [process_edge(task) for task in edge_tasks]
-            results.extend(edge_results)
+            edge_state = (padded_visible, padded_thermal, padded_joint,
+                          padded_transform, resolution, tile,
+                          prior_radius_m, structure_candidates)
+            results.extend(_map_register_tasks(
+                edge_tasks, _tile_worker_edge, workers, edge_state))
     raw = [record for record in results if record is not None]
     return apply_displacement_domain(raw)

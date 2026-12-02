@@ -60,3 +60,20 @@ def test_synthetic_pipeline_robust_to_noise_and_nodata():
     error = np.hypot(dx + 0.30, dy + 0.20)
     assert float(np.mean(error)) < 0.10
 
+
+def test_register_parallel_matches_serial():
+    """Forked tile workers reproduce the serial records exactly."""
+    visible = _texture()
+    thermal = np.roll(visible, shift=(2, -3), axis=(0, 1))
+    joint = np.ones_like(visible, bool)
+    transform = from_origin(0.0, 100.0, 0.1, 0.1)
+    serial, _ = register(visible, thermal, joint, transform, 0.1,
+                         4.0, 2.0, workers=1)
+    parallel, _ = register(visible, thermal, joint, transform, 0.1,
+                           4.0, 2.0, workers=2)
+    assert len(serial) == len(parallel)
+    for left, right in zip(serial, parallel):
+        assert (left["row"], left["column"]) == (right["row"], right["column"])
+        assert left["dx_m"] == right["dx_m"]
+        assert left["dy_m"] == right["dy_m"]
+        assert left["cc"] == right["cc"]
