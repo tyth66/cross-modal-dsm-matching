@@ -239,7 +239,9 @@ def test_production_coverage_uses_thermal_dsm_on_its_native_grid(monkeypatch, tm
     assert result.summary["panel_points_corrected_valid"] == 1
     assert payload["summary"]["panel_ids_excluded_original_nodata"] == 2
     assert "valid thermal DSM elevation" in payload["summary"]["mapping_policy"]
-    quality = payload["summary"]["quality_diagnostics"]
+    assert "quality_diagnostics" not in payload["summary"]
+    quality = json.loads((output.parent / "quality_report.json").read_text())
+    assert payload["summary"]["quality_report"].endswith("quality_report.json")
     assert quality["observations"]["fit_residual_m"]["median"] == pytest.approx(2.0)
     assert quality["mapping"]["centers_sampled"] == 3
     assert quality["mapping"]["thermal_dsm_corrected_centers_valid"] == 1

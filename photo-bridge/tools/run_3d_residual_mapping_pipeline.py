@@ -168,7 +168,7 @@ def main(argv=None) -> int:
     parser.add_argument("--quality-level", choices=("off", "basic", "extended"),
                         default="basic", help="Quality report level (default: basic).")
     parser.add_argument("--quality-json", type=Path, default=None,
-                        help="Optional standalone quality report JSON.")
+                        help="Standalone quality report path (default: <out_dir>/quality_report.json).")
     args = parser.parse_args(argv)
     mapping_root = (args.mapping_root or args.out_dir or Path.cwd() / "mapping").resolve()
     out_dir = (args.out_dir or mapping_root / "pipeline").resolve()

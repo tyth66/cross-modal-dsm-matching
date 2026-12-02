@@ -117,12 +117,17 @@ def run_final_pipeline(inputs: FinalPipelineInputs) -> FinalPipelineResult:
         performance = quality.setdefault("performance", {})
         performance["quality_s"] = quality_seconds
         performance["total_s"] = quality_seconds + planimetric_seconds + mapping_seconds
-        computation.summary["quality_diagnostics"] = quality
-        if inputs.quality_json is not None:
-            try:
-                write_json(inputs.quality_json, quality, compact=True)
-            except Exception as exc:
-                quality["write_error"] = "%s: %s" % (type(exc).__name__, exc)
+        # Diagnostics are a separate artifact: the delivered mapping payload
+        # carries only mapping data, and the report is written next to it
+        # (or to --quality-json when given).
+        quality_path = (inputs.quality_json if inputs.quality_json is not None
+                        else inputs.output_json.parent / "quality_report.json")
+        try:
+            write_json(quality_path, quality, compact=True)
+            computation.summary["quality_report"] = str(quality_path)
+        except Exception as exc:
+            computation.summary["quality_report_error"] = "%s: %s" % (
+                type(exc).__name__, exc)
     computation.summary["planimetric"] = provenance
     computation.summary["outputs"] = [str(inputs.output_json)]
     computation.summary["residual_model"] = "in_memory"
