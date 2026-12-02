@@ -72,3 +72,56 @@ def test_domain_recheck_and_candidate_covariance():
     covariance = _candidate_covariance(
         {"covariance_px": [[1.0, 0.0], [0.0, 1.0]]}, 0.1)
     assert covariance[0, 0] == pytest.approx(0.01 + 0.0025)
+
+def test_rescore_structure_parallel_loop_matches_serial(monkeypatch):
+    """One reranker per thread, identical records and counts as the serial loop."""
+    from pathlib import Path
+
+    from registration_algorithms.application import planimetric
+
+    class FakeReranker:
+        def __init__(self, *args):
+            pass
+
+        def close(self):
+            pass
+
+        def rescore(self, east, north, candidates):
+            index = 1 if east < 100.0 else 0
+            return {
+                "status": (ortho_structure.QUALIFIED if east < 100.0
+                           else "weak_context"),
+                "index": index,
+                "east": candidates[index]["dx_m"],
+                "north": candidates[index]["dy_m"],
+                "scores": [0.5, 0.4], "score": 0.5, "margin": 0.1,
+                "mass": 100.0, "diversity": 0.2,
+            }
+
+    monkeypatch.setattr(planimetric, "OrthoStructureReranker", FakeReranker)
+
+    def records():
+        return [{"east": float(index * 10), "north": 0.0,
+                 "dx_m": 0.0, "dy_m": 0.0,
+                 "structure_candidates": [
+                     {"dx_m": 0.0, "dy_m": 0.0,
+                      "covariance_px": [[1.0, 0.0], [0.0, 1.0]]},
+                     {"dx_m": 0.2, "dy_m": -0.2,
+                      "covariance_px": [[1.0, 0.0], [0.0, 1.0]]}]}
+                for index in range(24)]
+
+    def inputs(workers):
+        return planimetric.PlanimetricInputs(
+            visible_dsm=Path("visible.tif"), thermal_dsm=Path("thermal.tif"),
+            visible_world={"panels": []}, visible_ortho=Path("visible_ortho.tif"),
+            thermal_ortho=Path("thermal_ortho.tif"), ecc_workers=workers)
+
+    serial, parallel = records(), records()
+    serial_counts = planimetric.rescore_structure(serial, inputs(1), {})
+    parallel_counts = planimetric.rescore_structure(parallel, inputs(4), {})
+    assert parallel_counts == serial_counts
+    names = ("dx_m", "dy_m", "sigma_e", "sigma_n", "sigma_en",
+             "structure_status", "structure_score", "structure_margin")
+    for left, right in zip(serial, parallel):
+        for name in names:
+            assert left.get(name) == right.get(name)

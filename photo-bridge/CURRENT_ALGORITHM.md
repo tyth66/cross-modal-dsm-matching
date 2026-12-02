@@ -4,6 +4,8 @@
 
 测试：147 passed（生产测试）
 
+2026-12-02 变更（性能）：CLI 进程内 `GDAL_CACHEMAX=128`（可通过同名环境变量覆盖），六站峰值内存下降约 12%–42%；结构重排按 `ecc_workers` 并行（每线程独立正射句柄），run296 重排耗时 6.9 s → 1.9 s。六站交付 JSON 与改前逐位一致（仅 `summary.outputs` 路径不同）。
+
 2026-12-02 变更：诊断与主链路物理拆分——`run_final_pipeline` 不再调用质量诊断；诊断改由独立入口 `tools/run_dsm_quality_report.py`（复用同一输入重算 planimetric + mapping 后只写报告），交付 JSON 不再包含任何 `quality_report` 字段。
 
 2026-12-02 变更：原生正射结构重排成为唯一候选选择路径——删除 `structure_rerank` 开关与“无正射则跳过重排”的回退，`visible_ortho`/`thermal_ortho` 为必需输入；未通过结构确认的 tile 仍保留 DSM 峰。

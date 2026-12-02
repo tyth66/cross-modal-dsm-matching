@@ -53,6 +53,10 @@ read the grid arrays.
 The production CLI uses the 2% area target with no fixed tile cap by
 default; `--planimetric-tile-m` is an optional upper bound (run296 = 41.8 m).
 
+Both CLIs cap the GDAL block cache at 128 MB (`GDAL_CACHEMAX`, override via the
+same environment variable) and run structure rerank on `--planimetric-workers`
+threads; the delivered JSON is bit-identical to the serial path.
+
 ```bash
 python3 tools/run_3d_residual_mapping_pipeline.py --result-dir <run> \
   --visible-dsm ... --thermal-dsm ... --visible-ortho ... --thermal-ortho ...

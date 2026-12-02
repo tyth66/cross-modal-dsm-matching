@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -10,6 +11,7 @@ TOOLS = Path(__file__).resolve().parent
 BASE = TOOLS.parent
 sys.path.insert(0, str(BASE))
 sys.path.insert(0, str(TOOLS))
+os.environ.setdefault("GDAL_CACHEMAX", "128")
 
 from registration_algorithms.application import (  # noqa: E402
     PlanimetricInputs, QualityReportInputs, run_quality_report,

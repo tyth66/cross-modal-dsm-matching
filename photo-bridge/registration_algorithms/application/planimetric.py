@@ -1,6 +1,8 @@
 """Application use case: estimate the planimetric DSM shift field."""
 from __future__ import annotations
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -356,41 +358,79 @@ def rescore_structure(records, inputs: PlanimetricInputs, domain) -> dict | None
     replacement is re-tested against the admission ellipse and takes the
     candidate's own ECC covariance; every other observation keeps the DSM
     peak and records why.
+
+    Tiles are independent, so the scoring runs on ``ecc_workers`` threads with
+    one ortho reranker per thread (rasterio handles are not shared across
+    threads).  Results are consumed in input order, so the record mutations and
+    the returned counts are identical to the serial loop.
     """
-    reranker = OrthoStructureReranker(inputs.visible_ortho,
-                                      inputs.thermal_ortho,
-                                      inputs.visible_world)
-    counts = {"scored": 0, "qualified": 0, "status": {}}
-    try:
-        for record in records:
-            candidates = record.get("structure_candidates") or []
-            verdict = reranker.rescore(record["east"], record["north"],
-                                       candidates)
-            status = verdict["status"]
-            if status == QUALIFIED:
-                if not _inside_domain(domain, verdict["east"],
-                                      verdict["north"]):
-                    status = "outside_domain"
-                else:
-                    candidate = candidates[verdict["index"]]
-                    covariance = _candidate_covariance(
-                        candidate, inputs.resolution_m)
-                    record["sigma_e"] = float(np.sqrt(max(covariance[0, 0], 0.0)))
-                    record["sigma_n"] = float(np.sqrt(max(covariance[1, 1], 0.0)))
-                    record["sigma_en"] = float(covariance[0, 1])
-                    record["structure_original_dx_m"] = record["dx_m"]
-                    record["structure_original_dy_m"] = record["dy_m"]
-                    record["dx_m"] = verdict["east"]
-                    record["dy_m"] = verdict["north"]
-                    counts["qualified"] += 1
-            record["structure_status"] = status
-            record["structure_scores"] = verdict.get("scores")
-            record["structure_score"] = verdict.get("score")
-            record["structure_margin"] = verdict.get("margin")
-            record["structure_mass"] = verdict.get("mass")
-            record["structure_diversity"] = verdict.get("diversity")
-            counts["scored"] += 1
-            counts["status"][status] = counts["status"].get(status, 0) + 1
-    finally:
-        reranker.close()
+    paths = (inputs.visible_ortho, inputs.thermal_ortho, inputs.visible_world)
+    workers = max(1, int(getattr(inputs, "ecc_workers", 1)))
+
+    def adjudicate(record, verdict, candidates):
+        status = verdict["status"]
+        replaced = 0
+        if status == QUALIFIED:
+            if not _inside_domain(domain, verdict["east"],
+                                  verdict["north"]):
+                status = "outside_domain"
+            else:
+                candidate = candidates[verdict["index"]]
+                covariance = _candidate_covariance(
+                    candidate, inputs.resolution_m)
+                record["sigma_e"] = float(np.sqrt(max(covariance[0, 0], 0.0)))
+                record["sigma_n"] = float(np.sqrt(max(covariance[1, 1], 0.0)))
+                record["sigma_en"] = float(covariance[0, 1])
+                record["structure_original_dx_m"] = record["dx_m"]
+                record["structure_original_dy_m"] = record["dy_m"]
+                record["dx_m"] = verdict["east"]
+                record["dy_m"] = verdict["north"]
+                replaced = 1
+        record["structure_status"] = status
+        record["structure_scores"] = verdict.get("scores")
+        record["structure_score"] = verdict.get("score")
+        record["structure_margin"] = verdict.get("margin")
+        record["structure_mass"] = verdict.get("mass")
+        record["structure_diversity"] = verdict.get("diversity")
+        return status, replaced
+
+    def score(record, reranker):
+        candidates = record.get("structure_candidates") or []
+        return reranker.rescore(record["east"], record["north"], candidates), candidates
+
+    if workers == 1:
+        reranker = OrthoStructureReranker(*paths)
+        try:
+            outcomes = [adjudicate(record, *score(record, reranker))
+                        for record in records]
+        finally:
+            reranker.close()
+    else:
+        local = threading.local()
+        rerankers = []
+        lock = threading.Lock()
+
+        def reranker_for_thread():
+            reranker = getattr(local, "reranker", None)
+            if reranker is None:
+                reranker = OrthoStructureReranker(*paths)
+                local.reranker = reranker
+                with lock:
+                    rerankers.append(reranker)
+            return reranker
+
+        def process(record):
+            return adjudicate(record, *score(record, reranker_for_thread()))
+
+        try:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                outcomes = list(pool.map(process, records))
+        finally:
+            for reranker in rerankers:
+                reranker.close()
+
+    counts = {"scored": len(outcomes), "qualified": 0, "status": {}}
+    for status, replaced in outcomes:
+        counts["qualified"] += replaced
+        counts["status"][status] = counts["status"].get(status, 0) + 1
     return counts

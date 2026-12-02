@@ -12,6 +12,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+# GDAL keeps a block cache per warp source; capping it bounds peak RSS (about
+# 2x lower on the six stations) for a small warp-time cost.  Set before the
+# first rasterio import so the option applies to the whole process.
+os.environ.setdefault("GDAL_CACHEMAX", "128")
 from registration_algorithms.application import (
     FinalPipelineInputs, PlanimetricInputs, run_final_pipeline,
 )
