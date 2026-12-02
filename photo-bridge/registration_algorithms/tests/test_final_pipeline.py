@@ -70,7 +70,6 @@ def _planimetric_result():
             requested_max_distance_m=30.0),
         attempts=({"attempt": 1, "tile_m": 40.0, "step_m": 20.0},
                   {"attempt": 2, "tile_m": 20.0, "step_m": 10.0}),
-        structure=None,
         records=accepted, accepted=accepted,
         numeric_qa={},
         timings={},

@@ -15,8 +15,7 @@ def _record(east, north, dx=0.1, dy=0.0, candidates=None, **extra):
            "candidate_count": len(candidates) if candidates else 1,
            "ambiguous": False, "alias_conflict": False,
            "search_boundary": False, "period_m": None,
-           "sigma_e": 0.05, "sigma_n": 0.05, "sigma_en": 0.0,
-           "structure_status": None}
+           "sigma_e": 0.05, "sigma_n": 0.05, "sigma_en": 0.0}
     row.update(extra)
     return row
 
@@ -47,16 +46,6 @@ def test_competing_peak_and_search_boundary_are_separate_flags():
     assert tile["competing"] is True
     assert tile["search_boundary"] is True
 
-
-def test_structure_replacement_is_distinguished_from_confirmation():
-    replaced = _record(0.0, 0.0, structure_status="qualified",
-                       structure_original_dx_m=0.0, structure_original_dy_m=0.0)
-    confirmed = _record(10.0, 0.0, structure_status="qualified")
-    result = SimpleNamespace(records=[replaced, confirmed],
-                             accepted=[replaced, confirmed])
-    report = matching_quality(result)
-    assert report["structure_replaced"] == 1
-    assert report["structure_confirmed_original"] == 1
 
 
 def test_jacobian_summary_reports_non_positive_and_anomalous_scale():

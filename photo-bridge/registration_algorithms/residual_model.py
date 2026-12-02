@@ -267,7 +267,6 @@ def fit_regularized_field(rows: Iterable[dict], tile_m: float,
         "residual_e": float(residual[i, 0]), "residual_n": float(residual[i, 1]),
         "sigma_m": float(np.hypot(rows[i]["sigma_e"], rows[i]["sigma_n"])),
         "unambiguous": bool(rows[i].get("candidate_unambiguous", True)),
-        "reranked": bool(rows[i].get("structure_status") == "qualified"),
     } for i in range(len(rows))]
     return RegularizedPlanimetricField(
         tiles=tiles, centers=centers, weights=fit_weights,

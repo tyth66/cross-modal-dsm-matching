@@ -44,18 +44,13 @@ read the grid arrays.
 - The production observation risk model is A0 mixture: peak scatter about the
   softmax(50·cc)-weighted mean, mapped to EN by `B = diag(r, -r)`, plus a
   `sigma0 = 0.05 m` floor. It is the only risk implementation.
-- Structurally reranked tiles take the selected candidate's normalized
-  inverse-Hessian covariance instead of the mixture scatter.
-- Both orthos are required inputs: native-ortho structure rerank is the only
-  candidate-selection path, and there is no skip/fallback branch. Tiles the
-  reranker does not confirm keep their DSM peak.
 
 The production CLI uses the 2% area target with no fixed tile cap by
 default; `--planimetric-tile-m` is an optional upper bound (run296 = 41.8 m).
 
 Both CLIs cap the GDAL block cache at 128 MB (`GDAL_CACHEMAX`, override via the
-same environment variable) and run structure rerank on `--planimetric-workers`
-threads; the delivered JSON is bit-identical to the serial path.
+same environment variable); tile matching runs on `--planimetric-workers`
+threads and the delivered JSON is bit-identical to the serial path.
 
 The summary grid is capped at ~120k samples (`--grid-step` is a floor; the
 effective value is reported as `grid_step_px`), which only changes the summary
@@ -64,7 +59,7 @@ statistics, not panel coordinates. The payload is streamed panel by panel.
 Tile matching runs on forked worker processes (`--planimetric-workers`, 16 is
 faster than 8 on a 32-core host); the masked-ECC FFT pads to `size + max_shift`
 instead of `2 * size`. Both leave the delivered panels within 1.2e-7 px of the
-serial result and keep the structure counts identical.
+serial result.
 
 ```bash
 python3 tools/run_3d_residual_mapping_pipeline.py --result-dir <run> \
@@ -105,7 +100,6 @@ registration_algorithms/
   residual_model.py      shared centered displacement field
   gls.py                 GLS-RBF solver and numerical diagnostics
   boundary_field.py      production boundary correction
-  ortho_structure.py     native-ortho structure reranking
 ```
 
 ## Documentation

@@ -1,8 +1,6 @@
 """Application use case: estimate the planimetric DSM shift field."""
 from __future__ import annotations
 
-import threading
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -10,9 +8,7 @@ from time import perf_counter
 
 import numpy as np
 
-from ..dsm_registration import load_grid, pixel_covariance_to_world, register
-from ..masked_ecc import SIGMA0_M
-from ..ortho_structure import QUALIFIED, OrthoStructureReranker
+from ..dsm_registration import load_grid, register
 from ..residual_model import PlanimetricField, fit_regularized_field
 from ..vertical_estimation import component_shifts
 
@@ -46,12 +42,6 @@ class PlanimetricInputs:
     ecc_workers: int = 8
     regularized_kernel_m: float | None = None
     regularized_ridge: float = 0.1
-    # Native-ortho structure rerank is the only candidate-selection path: both
-    # orthos are required inputs and the reranker always runs.  It remains a
-    # ranking heuristic, not an independent identity channel (candidate pools
-    # without the true peak still pass).
-    visible_ortho: Path | None = None
-    thermal_ortho: Path | None = None
     spectral_qa: bool = False
 
 
@@ -71,9 +61,6 @@ def validate_planimetric_inputs(inputs: PlanimetricInputs) -> None:
             continue
         if not value > 0:
             raise ValueError("%s must be positive" % name)
-    if inputs.visible_ortho is None or inputs.thermal_ortho is None:
-        raise ValueError(
-            "structure rerank requires visible_ortho and thermal_ortho")
 
 
 @dataclass(frozen=True)
@@ -144,7 +131,6 @@ class PlanimetricResult:
     tiling: TilingPlan
     field_support: FieldSupportPlan
     attempts: tuple[dict, ...]
-    structure: dict | None = None
     numeric_qa: dict | None = None
     timings: dict | None = None
 
@@ -246,8 +232,7 @@ def estimate_planimetric(inputs: PlanimetricInputs) -> PlanimetricResult:
             visible_values, thermal_values, joint, transform, resolution,
             tile_m, step_m, inputs.ecc_workers,
             prior_radius_m=inputs.prior_radius_m,
-            include_boundary=True,
-            structure_candidates=True)
+            include_boundary=True)
         # Ambiguity/alias are recorded per tile as diagnostics only; the
         # displacement-domain filter inside register is the only admission gate.
         accepted_raw = list(records)
@@ -282,9 +267,6 @@ def estimate_planimetric(inputs: PlanimetricInputs) -> PlanimetricResult:
     accepted_raw, records, tile_m, step_m, domain = best
     matching_seconds = perf_counter() - matching_started
     accepted = list(accepted_raw)
-    structure_started = perf_counter()
-    structure = rescore_structure(accepted, inputs, domain)
-    structure_seconds = perf_counter() - structure_started
     outliers = len(records) - len(accepted)
     if not accepted:
         raise ValueError("no usable DSM tiles produced a finite registration")
@@ -323,114 +305,9 @@ def estimate_planimetric(inputs: PlanimetricInputs) -> PlanimetricResult:
             overlap_height_m=overlap_height_m,
             requested_tile_m=plan.requested_tile_m,
             requested_step_m=plan.requested_step_m),
-        attempts=tuple(attempts), structure=structure, numeric_qa=numeric_qa,
+        attempts=tuple(attempts), numeric_qa=numeric_qa,
         timings={"prepare_s": prepared_seconds,
                  "matching_s": matching_seconds,
-                 "structure_s": structure_seconds,
                  "field_fit_s": fit_seconds,
                  "components_s": components_seconds,
                  "total_s": perf_counter() - started})
-
-
-
-def _inside_domain(domain, east, north) -> bool:
-    """Test a displacement against the admission ellipse used by register()."""
-    covariance = domain.get("covariance_m2")
-    if covariance is None:
-        return True
-    delta = np.array([east - float(domain["center_dx_m"]),
-                      north - float(domain["center_dy_m"])])
-    distance = float(delta @ np.linalg.inv(np.asarray(covariance, float)) @ delta)
-    return distance <= float(domain["radius"]) ** 2
-
-
-def _candidate_covariance(candidate, resolution_m: float):
-    covariance = pixel_covariance_to_world(
-        np.asarray(candidate["covariance_px"], float), resolution_m)
-    return covariance + (SIGMA0_M ** 2) * np.eye(2)
-
-
-def rescore_structure(records, inputs: PlanimetricInputs, domain) -> dict | None:
-    """Replace the DSM peak with a structurally accepted candidate.
-
-    Only a candidate that wins the native-ortho edge agreement with a source
-    mass, direction diversity, overlap and margin gate is accepted.  The
-    replacement is re-tested against the admission ellipse and takes the
-    candidate's own ECC covariance; every other observation keeps the DSM
-    peak and records why.
-
-    Tiles are independent, so the scoring runs on ``ecc_workers`` threads with
-    one ortho reranker per thread (rasterio handles are not shared across
-    threads).  Results are consumed in input order, so the record mutations and
-    the returned counts are identical to the serial loop.
-    """
-    paths = (inputs.visible_ortho, inputs.thermal_ortho, inputs.visible_world)
-    workers = max(1, int(getattr(inputs, "ecc_workers", 1)))
-
-    def adjudicate(record, verdict, candidates):
-        status = verdict["status"]
-        replaced = 0
-        if status == QUALIFIED:
-            if not _inside_domain(domain, verdict["east"],
-                                  verdict["north"]):
-                status = "outside_domain"
-            else:
-                candidate = candidates[verdict["index"]]
-                covariance = _candidate_covariance(
-                    candidate, inputs.resolution_m)
-                record["sigma_e"] = float(np.sqrt(max(covariance[0, 0], 0.0)))
-                record["sigma_n"] = float(np.sqrt(max(covariance[1, 1], 0.0)))
-                record["sigma_en"] = float(covariance[0, 1])
-                record["structure_original_dx_m"] = record["dx_m"]
-                record["structure_original_dy_m"] = record["dy_m"]
-                record["dx_m"] = verdict["east"]
-                record["dy_m"] = verdict["north"]
-                replaced = 1
-        record["structure_status"] = status
-        record["structure_scores"] = verdict.get("scores")
-        record["structure_score"] = verdict.get("score")
-        record["structure_margin"] = verdict.get("margin")
-        record["structure_mass"] = verdict.get("mass")
-        record["structure_diversity"] = verdict.get("diversity")
-        return status, replaced
-
-    def score(record, reranker):
-        candidates = record.get("structure_candidates") or []
-        return reranker.rescore(record["east"], record["north"], candidates), candidates
-
-    if workers == 1:
-        reranker = OrthoStructureReranker(*paths)
-        try:
-            outcomes = [adjudicate(record, *score(record, reranker))
-                        for record in records]
-        finally:
-            reranker.close()
-    else:
-        local = threading.local()
-        rerankers = []
-        lock = threading.Lock()
-
-        def reranker_for_thread():
-            reranker = getattr(local, "reranker", None)
-            if reranker is None:
-                reranker = OrthoStructureReranker(*paths)
-                local.reranker = reranker
-                with lock:
-                    rerankers.append(reranker)
-            return reranker
-
-        def process(record):
-            return adjudicate(record, *score(record, reranker_for_thread()))
-
-        try:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                outcomes = list(pool.map(process, records))
-        finally:
-            for reranker in rerankers:
-                reranker.close()
-
-    counts = {"scored": len(outcomes), "qualified": 0, "status": {}}
-    for status, replaced in outcomes:
-        counts["qualified"] += replaced
-        counts["status"][status] = counts["status"].get(status, 0) + 1
-    return counts

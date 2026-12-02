@@ -38,10 +38,6 @@ DISPLACEMENT_DOMAIN_MIN_CLUSTER = 6
 DISPLACEMENT_DOMAIN_MAD_FLOOR_M = 0.15
 DISPLACEMENT_DOMAIN_COVARIANCE_FLOOR_M2 = 0.25
 DISPLACEMENT_DOMAIN_SEED_GRID = 7
-# Candidate pool kept for native-ortho structure re-selection.  The five
-# ECC peaks used by the field are too few: the component-consistent peak can
-# rank below them on a periodic array.
-STRUCTURE_CANDIDATE_LIMIT = 24
 
 
 def load_grid(visible: Path, thermal: Path, resolution: float,
@@ -155,8 +151,7 @@ def _competing_separation(candidates, resolution, cc_margin=0.02):
 def _register_tile(visible, thermal, joint, transform, resolution,
                    tile: int, row: int, column: int, top: int, left: int,
                    prior_radius_m: float = 2.0,
-                   min_valid_fraction: float = 0.5,
-                   structure_candidates: bool = False):
+                   min_valid_fraction: float = 0.5):
     """Register one tile and return it as an observation.
 
     The ECC search is computed over the candidate-dependent common mask, not
@@ -207,16 +202,6 @@ def _register_tile(visible, thermal, joint, transform, resolution,
     else:
         global_separation_m = 0.0
         global_cc = float("nan")
-    structure_pool = []
-    if structure_candidates:
-        extended = masked_ecc_candidates(
-            first, second, mask, resolution, top_k=STRUCTURE_CANDIDATE_LIMIT,
-            prior=prior, radius_px=radius_px, surface=surface, peaks=peaks)
-        structure_pool = [{"dx_m": float(item["sx"] * resolution),
-                           "dy_m": float(-item["sy"] * resolution),
-                           "covariance_px": item["covariance_px"],
-                           "rho": float(item["cc"])}
-                          for item in extended]
     alias_conflict = bool(
         np.isfinite(global_cc)
         and global_separation_m > radius_px * resolution
@@ -292,7 +277,6 @@ def _register_tile(visible, thermal, joint, transform, resolution,
         "cc_second": float(forward[1]["cc"]) if len(forward) > 1 else float(best["cc"]),
         "candidate_count": len(forward),
         "candidates": forward,
-        "structure_candidates": structure_pool,
         "candidate_mode_count": int(mode_quality["mode_count"]),
         "candidate_top_mass": float(mode_quality["top_mass"]),
         "candidate_second_mass": float(mode_quality["second_mass"]),
@@ -576,22 +560,20 @@ _TILE_WORKER = None
 
 def _tile_worker_main(task):
     (visible, thermal, joint, transform, resolution, tile,
-     prior_radius_m, structure_candidates) = _TILE_WORKER
+     prior_radius_m) = _TILE_WORKER
     row, column, top, left = task
     return _register_tile(visible, thermal, joint, transform, resolution,
                           tile, row, column, top, left,
-                          prior_radius_m=prior_radius_m,
-                          structure_candidates=structure_candidates)
+                          prior_radius_m=prior_radius_m)
 
 
 def _tile_worker_boundary(task):
     (visible, thermal, joint, transform, resolution, tile,
-     prior_radius_m, structure_candidates) = _TILE_WORKER
+     prior_radius_m) = _TILE_WORKER
     record = _register_tile(visible, thermal, joint, transform, resolution,
                             tile, 0, 0, task["top"], task["left"],
                             prior_radius_m=prior_radius_m,
-                            min_valid_fraction=0.50,
-                            structure_candidates=structure_candidates)
+                            min_valid_fraction=0.50)
     if record is None:
         return None
     sample = transform * (task["sample_x"] + 0.5, task["sample_y"] + 0.5)
@@ -603,13 +585,12 @@ def _tile_worker_boundary(task):
 
 def _tile_worker_edge(task):
     (visible, thermal, joint, transform, resolution, tile,
-     prior_radius_m, structure_candidates) = _TILE_WORKER
+     prior_radius_m) = _TILE_WORKER
     top, left = task
     return _register_tile(visible, thermal, joint, transform, resolution,
                           tile, 0, 0, top, left,
                           prior_radius_m=prior_radius_m,
-                          min_valid_fraction=0.25,
-                          structure_candidates=structure_candidates)
+                          min_valid_fraction=0.25)
 
 
 def _map_register_tasks(tasks, worker, workers, state):
@@ -628,8 +609,7 @@ def _map_register_tasks(tasks, worker, workers, state):
 
 def register(visible, thermal, joint, transform, resolution,
              tile_m: float, step_m: float, workers: int = 1,
-             prior_radius_m: float = 2.0, include_boundary: bool = False,
-             structure_candidates: bool = False):
+             prior_radius_m: float = 2.0, include_boundary: bool = False):
     tile = int(round(tile_m / resolution))
     step = int(round(step_m / resolution))
     height, width = joint.shape
@@ -643,7 +623,7 @@ def register(visible, thermal, joint, transform, resolution,
              for row, top in enumerate(range(0, height - tile + 1, step))
              for column, left in enumerate(range(0, width - tile + 1, step))]
     main_state = (visible, thermal, joint, transform, resolution, tile,
-                  prior_radius_m, structure_candidates)
+                  prior_radius_m)
     results = _map_register_tasks(tasks, _tile_worker_main, workers,
                                   main_state)
     if include_boundary:
@@ -651,7 +631,7 @@ def register(visible, thermal, joint, transform, resolution,
             joint, tile, step, transform, resolution)
         if boundary_tasks:
             boundary_state = (visible, thermal, joint, transform, resolution,
-                              tile, prior_radius_m, structure_candidates)
+                              tile, prior_radius_m)
             results.extend(_map_register_tasks(
                 boundary_tasks, _tile_worker_boundary, workers,
                 boundary_state))
@@ -667,7 +647,7 @@ def register(visible, thermal, joint, transform, resolution,
             edge_tasks = _edge_tasks(height, width, tile, step, pad)
             edge_state = (padded_visible, padded_thermal, padded_joint,
                           padded_transform, resolution, tile,
-                          prior_radius_m, structure_candidates)
+                          prior_radius_m)
             results.extend(_map_register_tasks(
                 edge_tasks, _tile_worker_edge, workers, edge_state))
     raw = [record for record in results if record is not None]

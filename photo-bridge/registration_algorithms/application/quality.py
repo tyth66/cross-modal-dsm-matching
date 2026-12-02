@@ -158,16 +158,6 @@ def observation_quality(result, *, extended: bool = False) -> dict:
 
 
 def _selected_source(row) -> str:
-    status = row.get("structure_status")
-    original_e = row.get("structure_original_dx_m")
-    original_n = row.get("structure_original_dy_m")
-    replaced = (original_e is not None and original_n is not None
-                and (abs(float(original_e) - float(row["dx_m"])) > 1e-9
-                     or abs(float(original_n) - float(row["dy_m"])) > 1e-9))
-    if replaced:
-        return "structure_replacement"
-    if status == "qualified":
-        return "structure_confirmed"
     if row.get("search_boundary"):
         return "search_boundary_peak"
     if row.get("ambiguous"):
@@ -241,13 +231,7 @@ def matching_quality(result, resolution_m: float = 0.1) -> dict:
             "global_separation_m": row.get("global_separation_m"),
             "alias_conflict": bool(row.get("alias_conflict", False)),
             "candidate_unambiguous": bool(row.get("candidate_unambiguous", True)),
-            "structure_score": row.get("structure_score"),
-            "structure_margin": row.get("structure_margin"),
-            "structure_mass": row.get("structure_mass"),
-            "structure_diversity": row.get("structure_diversity"),
             "selected_source": _selected_source(row),
-            "structure_status": row.get("structure_status"),
-            "structure_replaced": _selected_source(row) == "structure_replacement",
             "risk_eigenvalues": [risk["lambda_min"], risk["lambda_max"]],
             "risk_condition": risk["condition"],
             "risk_principal_angle_deg": risk["principal_angle_deg"],
@@ -267,17 +251,6 @@ def matching_quality(result, resolution_m: float = 0.1) -> dict:
         "search_boundary_limited": sum(1 for tile in tiles if tile["search_boundary"]),
         "candidate_unambiguous": sum(1 for tile in tiles if tile["candidate_unambiguous"]),
         "alias_conflict": sum(1 for tile in tiles if tile["alias_conflict"]),
-        "structure_status": {str(key): int(value) for key, value in Counter(
-            tile["structure_status"] for tile in tiles if tile["structure_status"]).items()},
-        "structure_score": _percentiles([tile["structure_score"] for tile in tiles
-                                          if tile["structure_score"] is not None]),
-        "structure_margin": _percentiles([tile["structure_margin"] for tile in tiles
-                                           if tile["structure_margin"] is not None]),
-        "structure_confirmed_original": sum(
-            1 for tile in tiles if tile["selected_source"] == "structure_confirmed"),
-        "structure_replaced": sum(1 for tile in tiles if tile["structure_replaced"]),
-        "structure_outside_domain": sum(
-            1 for tile in tiles if tile["structure_status"] == "outside_domain"),
         "risk_eigenvalue_min": _percentiles([tile["risk_eigenvalues"][0] for tile in tiles]),
         "risk_eigenvalue_max": _percentiles([tile["risk_eigenvalues"][1] for tile in tiles]),
         "risk_condition": _percentiles([tile["risk_condition"] for tile in tiles

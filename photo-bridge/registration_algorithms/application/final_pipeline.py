@@ -85,16 +85,13 @@ def planimetric_provenance(result) -> dict:
         "kernel_length_m": float(result.field.kernel_length_m),
         "ridge": float(result.field.ridge),
         "rbf_weighting": "covariance_gls",
-        "structure": (dict(result.structure) if result.structure else None),
     }
 
 
 def _run_in_memory(inputs, *, spectral_qa: bool = False):
     """Run the deterministic planimetric + mapping stages in memory."""
     started = perf_counter()
-    planimetric_inputs = replace(inputs.planimetric,
-                                 visible_ortho=inputs.visible_ortho,
-                                 thermal_ortho=inputs.thermal_ortho)
+    planimetric_inputs = inputs.planimetric
     if spectral_qa and not planimetric_inputs.spectral_qa:
         planimetric_inputs = replace(planimetric_inputs, spectral_qa=True)
     planimetric = estimate_planimetric(planimetric_inputs)
