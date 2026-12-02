@@ -26,8 +26,24 @@ class FinalPipelineInputs:
     thermal_ortho: Path
     output_json: Path
     grid_step: int = 16
-    quality_level: str = "basic"
-    quality_json: Path | None = None
+
+
+@dataclass(frozen=True)
+class QualityReportInputs:
+    """Inputs of the standalone diagnostic stage.
+
+    The diagnostic entry re-runs the deterministic planimetric + mapping
+    stages from the same inputs and writes only the quality report.  The
+    delivered mapping payload is neither read nor modified.
+    """
+
+    world: Mapping[str, Any]
+    planimetric: PlanimetricInputs
+    visible_ortho: Path
+    thermal_ortho: Path
+    output_json: Path
+    level: str = "basic"
+    grid_step: int = 16
 
 
 @dataclass(frozen=True)
@@ -73,67 +89,62 @@ def planimetric_provenance(result) -> dict:
     }
 
 
-def run_final_pipeline(inputs: FinalPipelineInputs) -> FinalPipelineResult:
-    stages: list[dict] = []
-    if inputs.quality_level not in ("off", "basic", "extended"):
-        raise ValueError("quality_level must be off, basic or extended")
+def _run_in_memory(inputs, *, spectral_qa: bool = False):
+    """Run the deterministic planimetric + mapping stages in memory."""
     started = perf_counter()
     planimetric_inputs = replace(inputs.planimetric,
                                  visible_ortho=inputs.visible_ortho,
                                  thermal_ortho=inputs.thermal_ortho)
-    if inputs.quality_level == "extended" and not planimetric_inputs.spectral_qa:
+    if spectral_qa and not planimetric_inputs.spectral_qa:
         planimetric_inputs = replace(planimetric_inputs, spectral_qa=True)
     planimetric = estimate_planimetric(planimetric_inputs)
     planimetric_seconds = perf_counter() - started
-    provenance = planimetric_provenance(planimetric)
-    field = planimetric.field
-    stages.append({"stage": "planimetric_residual", "in_memory": True})
-    mapping_inputs = MappingInputs(
+    mapping_started = perf_counter()
+    computation = compute_mapping(MappingInputs(
         visible_world=inputs.world,
-        field=field,
+        field=planimetric.field,
         visible_ortho=inputs.visible_ortho,
         thermal_ortho=inputs.thermal_ortho,
         thermal_dsm=inputs.planimetric.thermal_dsm,
         residual_model_path=Path("in_memory"),
         grid_step=inputs.grid_step,
         grid_mode="summary",
-    )
-    computation = compute_mapping(mapping_inputs)
-    mapping_seconds = perf_counter() - started - planimetric_seconds
-    quality_started = perf_counter()
-    try:
-        quality = build_quality_report(
-            planimetric, computation, inputs.world, inputs.thermal_ortho,
-            level=inputs.quality_level,
-            timings={"planimetric_s": planimetric_seconds,
-                     "mapping_s": mapping_seconds},
-            resolution_m=float(planimetric_inputs.resolution_m))
-    except Exception as exc:
-        quality = {"schema": "dsm_registration_quality/v2",
-                   "level": inputs.quality_level,
-                   "error": "%s: %s" % (type(exc).__name__, exc)}
-    quality_seconds = perf_counter() - quality_started
-    if quality is not None:
-        performance = quality.setdefault("performance", {})
-        performance["quality_s"] = quality_seconds
-        performance["total_s"] = quality_seconds + planimetric_seconds + mapping_seconds
-        # Diagnostics are a separate artifact: the delivered mapping payload
-        # carries only mapping data, and the report is written next to it
-        # (or to --quality-json when given).
-        quality_path = (inputs.quality_json if inputs.quality_json is not None
-                        else inputs.output_json.parent / "quality_report.json")
-        try:
-            write_json(quality_path, quality, compact=True)
-            computation.summary["quality_report"] = str(quality_path)
-        except Exception as exc:
-            computation.summary["quality_report_error"] = "%s: %s" % (
-                type(exc).__name__, exc)
-    computation.summary["planimetric"] = provenance
+    ))
+    timings = {"planimetric_s": planimetric_seconds,
+               "mapping_s": perf_counter() - mapping_started}
+    return planimetric, computation, timings
+
+
+def run_final_pipeline(inputs: FinalPipelineInputs) -> FinalPipelineResult:
+    planimetric, computation, _ = _run_in_memory(inputs)
+    computation.summary["planimetric"] = planimetric_provenance(planimetric)
     computation.summary["outputs"] = [str(inputs.output_json)]
     computation.summary["residual_model"] = "in_memory"
     write_json(inputs.output_json, mapping_result_payload(computation),
                compact=True)
-    stages.append({"stage": "visible_to_thermal_mapping", "in_memory": True})
-    return FinalPipelineResult(final_json=inputs.output_json,
-                               summary=dict(computation.summary),
-                               stages=tuple(stages))
+    return FinalPipelineResult(
+        final_json=inputs.output_json,
+        summary=dict(computation.summary),
+        stages=(({"stage": "planimetric_residual", "in_memory": True}),
+                ({"stage": "visible_to_thermal_mapping", "in_memory": True})),
+    )
+
+
+def run_quality_report(inputs: QualityReportInputs) -> Path:
+    """Write the standalone diagnostic report without touching delivery."""
+    if inputs.level not in ("basic", "extended"):
+        raise ValueError("quality level must be basic or extended")
+    planimetric, computation, timings = _run_in_memory(
+        inputs, spectral_qa=inputs.level == "extended")
+    started = perf_counter()
+    report = build_quality_report(
+        planimetric, computation, inputs.world, inputs.thermal_ortho,
+        level=inputs.level, timings=timings,
+        resolution_m=float(inputs.planimetric.resolution_m))
+    quality_seconds = perf_counter() - started
+    performance = report.setdefault("performance", {})
+    performance["quality_s"] = quality_seconds
+    performance["total_s"] = (quality_seconds + timings["planimetric_s"]
+                              + timings["mapping_s"])
+    write_json(inputs.output_json, report, compact=True)
+    return inputs.output_json

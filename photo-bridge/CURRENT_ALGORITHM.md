@@ -4,6 +4,8 @@
 
 测试：147 passed（生产测试）
 
+2026-12-02 变更：诊断与主链路物理拆分——`run_final_pipeline` 不再调用质量诊断；诊断改由独立入口 `tools/run_dsm_quality_report.py`（复用同一输入重算 planimetric + mapping 后只写报告），交付 JSON 不再包含任何 `quality_report` 字段。
+
 2026-12-02 变更：原生正射结构重排成为唯一候选选择路径——删除 `structure_rerank` 开关与“无正射则跳过重排”的回退，`visible_ortho`/`thermal_ortho` 为必需输入；未通过结构确认的 tile 仍保留 DSM 峰。
 
 2026-12-02 变更：唯一生产风险模型收敛为 A0 mixture，删除 A2-X 风险模型、shadow 执行路径与实验 CLI（`--risk-model`、`--shadow-a2x`）；删除 mapping/quality 中的 shadow 字段与 `a2x_observations`。删除前后六站生产数值逐位一致（max EN/UV diff = 0.0，保守翻转 0，拓扑变化 0）。
@@ -254,7 +256,7 @@ conservative = source_valid AND field_supported AND target_valid
 
 ## 6.1 生产质量报告
 
-质量报告是**独立产物**：`run_final_pipeline` 把它写到映射结果同目录的 `quality_report.json`（或 `--quality-json` 指定路径，schema `dsm_registration_quality/v2`），交付 JSON 只在 `summary.quality_report` 记录路径，不内嵌诊断。报告分 `matching`、`observation`、`solver`、`field`、`boundary`、`mapping`、`performance` 七段；`numerical`/`observations` 保留为兼容别名。
+质量诊断是**独立入口**：主链路 `run_final_pipeline` 不调用诊断、不写诊断文件；诊断由 `tools/run_dsm_quality_report.py` 单独启动（schema `dsm_registration_quality/v2`，`--level basic|extended`，`--out` 指定路径）。该入口用相同输入重算 planimetric + mapping，再只写报告，不触碰交付 JSON。报告分 `matching`、`observation`、`solver`、`field`、`boundary`、`mapping`、`performance` 七段；`numerical`/`observations` 保留为兼容别名。
 
 - `basic`（默认）：候选主/次峰与竞争/周期/搜索边界/结构状态、NN P50/P90、凸包与最大空洞、方向风险特征值、组件中心 Jacobian、边界修正量、覆盖与阵列拓扑；
 - `extended`：额外输出法方程条件数/特征值、白化设计奇异值、`d_eff=Σσ²/(σ²+ridge)`（固定权重与相似项条件下的 RBF 有效自由度，分母 2N）、条件噪声增益、加密 Jacobian 网格和空间留出。三套留出并列：
@@ -262,7 +264,7 @@ conservative = source_valid AND field_supported AND target_valid
   - `isolated_rmse_m`：再剔除与验证瓦片 footprint 相交的训练瓦片。隔离半径是瓦片边长 T，而支撑门只接受 `nearest ≤ D`（D ≤ 30 m），因此 **T > D 的站点所有验证点都不满足支撑门**（run277/run296 support = 0.00）。该指标是"无共享 footprint 的空间预测与无支撑外推稳定性压力测试"，**不是交付域定位精度**；
   - `sparse_rmse_m`：按格网行列奇偶相位留出四分之一瓦片（边界瓦片始终留在训练集），最近训练观测仍在支撑距离内、support = 1.00，才是交付域内的场预测指标。
   每折记录训练/验证数量、支撑率、覆盖率与 footprint 重叠率 `leakage.fraction`；并给出 M0（相似项）/M1（+RBF）/M2（+边界）在同一验证集上的消融，每折独立重拟合相似项、RBF 与边界模型。
-- `--quality-json` 覆盖默认报告路径；诊断只记录，不改变准入、覆盖或坐标；报告生成或写入失败写入 `summary.quality_report_error`，不阻断映射。
+- 诊断不改变准入、覆盖或坐标；独立入口失败直接报错，不影响此前已生成的交付 JSON。
 
 GLS 矩阵构造、方向精度、线性求解和数值诊断统一在 `registration_algorithms/gls.py`；生产场拟合与审计共用同一算子。
 

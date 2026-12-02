@@ -2,7 +2,8 @@
 """Application use cases for the position-mapping pipeline."""
 from .artifacts import write_csv, write_json
 from .final_pipeline import (
-    FinalPipelineInputs, FinalPipelineResult, run_final_pipeline,
+    FinalPipelineInputs, FinalPipelineResult, QualityReportInputs,
+    run_final_pipeline, run_quality_report,
 )
 from .mapping import (
     MappingComputation, MappingInputs, compute_mapping, mapping_result_payload,
@@ -21,6 +22,7 @@ __all__ = [
     "MappingInputs",
     "PlanimetricInputs",
     "PlanimetricResult",
+    "QualityReportInputs",
     "TilingPlan",
     "adaptive_field_support",
     "adaptive_tiling",
@@ -29,6 +31,7 @@ __all__ = [
     "mapping_result_payload",
     "nested_panel_points",
     "run_final_pipeline",
+    "run_quality_report",
     "write_csv",
     "write_json",
 ]

@@ -55,23 +55,28 @@ default; `--planimetric-tile-m` is an optional upper bound (run296 = 41.8 m).
 
 ```bash
 python3 tools/run_3d_residual_mapping_pipeline.py --result-dir <run> \
-  --quality-level extended --quality-json quality.json \
   --visible-dsm ... --thermal-dsm ... --visible-ortho ... --thermal-ortho ...
+
+# standalone diagnostic report (re-runs the same stages, writes only the report)
+python3 tools/run_dsm_quality_report.py --result-dir <run> --level extended \
+  --out quality.json --visible-dsm ... --thermal-dsm ... \
+  --visible-ortho ... --thermal-ortho ...
 ```
 
-The quality report is a **separate artifact**: it is written to
-`quality_report.json` next to the mapping result (or to `--quality-json` when
-given), and `summary.quality_report` only points at it. The delivered payload
-never embeds diagnostics. The report carries `matching`, `observation`,
-`solver`, `field`, `boundary`, `mapping` and `performance` sections. `basic` (default)
+The quality report is a **separate entry point**: the mapping pipeline never
+computes or writes diagnostics. Run `tools/run_dsm_quality_report.py` with the
+same inputs (`--level basic|extended --out report.json`); it re-runs the
+deterministic planimetric + mapping stages and writes only the report. The
+report carries `matching`, `observation`, `solver`, `field`, `boundary`,
+`mapping` and `performance` sections. `basic`
 records the candidate evidence, support/coverage states, component-center
 Jacobian and boundary correction. `extended` additionally records the normal
 spectrum, whitened-design singular values, `d_eff = sum(sigma^2/(sigma^2+ridge))`
 (conditional on fixed weights and fitted similarity), conditional noise gain,
 a sampled Jacobian grid and three spatial holdouts (quadrant, footprint-isolated
 and lattice-parity sparse) with an M0/M1/M2 ablation. Diagnostics never change
-admission, coverage or coordinates; a report or write failure is recorded under
-`summary.quality_report_error` rather than failing the mapping.
+admission, coverage or coordinates; the diagnostic entry fails loudly and never
+touches a delivered mapping.
 
 The GLS matrix construction, 2x2 direction precision, solve and numerical
 diagnostics live in `registration_algorithms/gls.py`; the production field fit
