@@ -88,37 +88,25 @@ def support_class(hull_margin_m, nearest_m, tile_m: float,
 
 
 def _coverage_weight_scale(centers: np.ndarray, tile_m: float) -> np.ndarray:
-    """Mean tile-footprint coverage count for each observation centre."""
+    """Mean tile-footprint coverage count for each observation centre.
+
+    Continuous definition: n_i = sum_j |Omega_i cap Omega_j| / |Omega_i| for
+    axis-aligned square footprints of side tile_m.  The overlap area is
+    separable, so
+
+        n_i = sum_j (1 - |e_i - e_j| / T)+ (1 - |n_i - n_j| / T)+
+
+    The previous implementation counted the same density on an axis-aligned
+    raster with cell T/8; its cell phase depended on the coordinate frame, so
+    rotating or flipping a station changed the counts and therefore the
+    similarity inlier mask.  The exact sum removes that discretisation.
+    """
     centers = np.asarray(centers, float)
     if len(centers) < 2:
         return np.ones(len(centers), float)
-    cell = max(float(tile_m) / 8.0, 1e-3)
-    half = float(tile_m) / 2.0
-    low = centers.min(axis=0) - half
-    high = centers.max(axis=0) + half
-    shape = np.maximum(1, np.ceil((high - low) / cell).astype(int) + 1)
-    counts = np.zeros(tuple(shape), np.float32)
-    for east, north in centers:
-        left = int(np.floor((east - half - low[0]) / cell))
-        right = int(np.ceil((east + half - low[0]) / cell))
-        bottom = int(np.floor((north - half - low[1]) / cell))
-        top = int(np.ceil((north + half - low[1]) / cell))
-        left, right = max(0, left), min(shape[0], right)
-        bottom, top = max(0, bottom), min(shape[1], top)
-        if right > left and top > bottom:
-            counts[left:right, bottom:top] += 1.0
-    scales = np.ones(len(centers), float)
-    for index, (east, north) in enumerate(centers):
-        left = int(np.floor((east - half - low[0]) / cell))
-        right = int(np.ceil((east + half - low[0]) / cell))
-        bottom = int(np.floor((north - half - low[1]) / cell))
-        top = int(np.ceil((north + half - low[1]) / cell))
-        left, right = max(0, left), min(shape[0], right)
-        bottom, top = max(0, bottom), min(shape[1], top)
-        if right > left and top > bottom:
-            scales[index] = max(1.0, float(np.mean(
-                counts[left:right, bottom:top])))
-    return scales
+    delta = np.abs(centers[:, None, :] - centers[None, :, :])
+    overlap = np.clip(1.0 - delta / float(tile_m), 0.0, None)
+    return np.maximum((overlap[..., 0] * overlap[..., 1]).sum(axis=1), 1.0)
 
 def _weighted_displacement_similarity(east: np.ndarray, north: np.ndarray,
                                       delta_e: np.ndarray, delta_n: np.ndarray,
